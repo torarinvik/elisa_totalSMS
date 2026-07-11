@@ -39,9 +39,9 @@ if [ "$SRC" = all ]; then
   FRAMES=${2:-600}
   mkdir -p "$REPO/build/loc"
   for m in sms bus z80 vdp joypad rom_database savestate scheduler sn76489; do
-    echo "compiling src/$m.elisa"
-    "$ELC" -emit obj -O0 -o "$REPO/build/$m.o" "$REPO/src/$m.elisa" 2>/dev/null || \
-      { echo "compile failed: $m"; exit 1; }
+    echo "building target $m"
+    "$ELC" build "$m" --project "$REPO" 2>/dev/null || \
+      { echo "build failed: $m"; exit 1; }
     grep '^export fn' "$REPO/src/$m.elisa" | sed -E 's/export fn ([A-Za-z0-9_]+).*/_\1/' \
       > "$REPO/build/loc/$m.exp"
     ld -r "$REPO/build/$m.o" -o "$REPO/build/loc/$m.o" \
@@ -70,8 +70,8 @@ if [ "$SRC" = all ]; then
 fi
 
 OBJ="$REPO/build/$SRC.o"
-echo "compiling src/$SRC.elisa -> build/$SRC.o"
-"$ELC" -emit obj -O0 -o "$OBJ" "$REPO/src/$SRC.elisa" 2>&1 | grep -v "duplicate libraries" || true
+echo "building target $SRC -> build/$SRC.o"
+"$ELC" build "$SRC" --project "$REPO" 2>&1 | grep -v "duplicate libraries" || true
 
 cd "$REF"
 sh zig_output/port_module.sh "$MODULE" "$OBJ" "${2:-600}"

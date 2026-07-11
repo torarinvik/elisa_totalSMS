@@ -1,0 +1,59 @@
+{
+  "version": "1",
+  "targets": {
+    "sms": {
+      "entry": "src/sms.elisa",
+      "emit": "obj",
+      "output": "build/sms.o",
+      "opt": "0"
+    },
+    "bus": {
+      "entry": "src/bus.elisa",
+      "emit": "obj",
+      "output": "build/bus.o",
+      "opt": "0"
+    },
+    "z80": {
+      "entry": "src/z80.elisa",
+      "emit": "obj",
+      "output": "build/z80.o",
+      "opt": "0"
+    },
+    "vdp": {
+      "entry": "src/vdp.elisa",
+      "emit": "obj",
+      "output": "build/vdp.o",
+      "opt": "0"
+    },
+    "joypad": {
+      "entry": "src/joypad.elisa",
+      "emit": "obj",
+      "output": "build/joypad.o",
+      "opt": "0"
+    },
+    "rom_database": {
+      "entry": "src/rom_database.elisa",
+      "emit": "obj",
+      "output": "build/rom_database.o",
+      "opt": "0"
+    },
+    "savestate": {
+      "entry": "src/savestate.elisa",
+      "emit": "obj",
+      "output": "build/savestate.o",
+      "opt": "0"
+    },
+    "scheduler": {
+      "entry": "src/scheduler.elisa",
+      "emit": "obj",
+      "output": "build/scheduler.o",
+      "opt": "0"
+    },
+    "sn76489": {
+      "entry": "src/sn76489.elisa",
+      "emit": "obj",
+      "output": "build/sn76489.o",
+      "opt": "0"
+    }
+  }
+}
