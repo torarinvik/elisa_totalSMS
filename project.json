@@ -1,6 +1,35 @@
 {
   "version": "1",
   "targets": {
+    "play": {
+      "entry": "src/play.elisa",
+      "emit": "obj",
+      "run-emit": "obj",
+      "output": "build/TotalSMS-elisa",
+      "opt": "2",
+      "foreign": [
+        "frontend/sms_sdl.c",
+        "TotalSMS/src/sn76489/blargg/blip_wrap.c",
+        "TotalSMS/src/sn76489/blargg/blip_buf.c"
+      ],
+      "link-flags": [
+        "-ITotalSMS/zig_src_patched/core",
+        "-ITotalSMS/src/sn76489",
+        "-I/opt/homebrew/include",
+        "build/loc/sms.o",
+        "build/loc/bus.o",
+        "build/loc/z80.o",
+        "build/loc/vdp.o",
+        "build/loc/joypad.o",
+        "build/loc/rom_database.o",
+        "build/loc/savestate.o",
+        "build/loc/scheduler.o",
+        "build/loc/sn76489.o",
+        "-L/opt/homebrew/lib",
+        "-lSDL3",
+        "-Wl,-rpath,/opt/homebrew/lib"
+      ]
+    },
     "sms": {
       "entry": "src/sms.elisa",
       "emit": "obj",

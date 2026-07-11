@@ -169,14 +169,11 @@ const CYC_CB: u8[256] = [
     8, 8, 8, 8, 8, 8, 15, 8, 8, 8, 8, 8, 8, 8, 15, 8,
     8, 8, 8, 8, 8, 8, 15, 8, 8, 8, 8, 8, 8, 8, 15, 8]
 
-# The -O0 codegen emits arena_free calls on zeroed (never-allocated-into)
-# stack region headers; no arena_alloc is ever referenced, so the runtime
-# arena_free would walk a NULL chain and do nothing. Satisfy the symbol with
-# an exact no-op so the object links without the Elisa runtime.
-def arena_free_stub(a: mutable void&?) -> void:
-    return
-
-export fn arena_free(a: mutable void&?) -> void = arena_free_stub
+# NOTE: the -O0 codegen emits arena_free calls on zeroed (never-allocated-into)
+# stack region headers. Links WITH the Elisa runtime resolve them to the real
+# arena_free (a safe no-op on a NULL chain); runtime-less harness links get a
+# no-op stub from verify.sh/port_module.sh instead. Do NOT export one here —
+# it collides with the runtime in native-executable builds (the play target).
 
 # ---------- struct access helpers ----------
 

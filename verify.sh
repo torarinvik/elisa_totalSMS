@@ -51,8 +51,10 @@ if [ "$SRC" = all ]; then
   D=$(mktemp -d); trap 'rm -rf "$D"' EXIT
   cc -O2 -Isrc/sn76489 -c src/sn76489/blargg/blip_wrap.c -o "$D/blip_wrap.o"
   cc -O2 -Isrc/sn76489 -c src/sn76489/blargg/blip_buf.c  -o "$D/blip_buf.o"
+  printf 'void arena_free(void* a) { (void)a; }\n' > "$D/arena_stub.c"
+  cc -O2 -c "$D/arena_stub.c" -o "$D/arena_stub.o"
   cc -O1 -std=c99 -Izig_src_patched/core zig_output/parity.c \
-     "$REPO"/build/loc/*.o "$D/blip_wrap.o" "$D/blip_buf.o" -o "$D/parity_all" \
+     "$REPO"/build/loc/*.o "$D/blip_wrap.o" "$D/blip_buf.o" "$D/arena_stub.o" -o "$D/parity_all" \
      2>&1 | grep -v "was built for newer" || true
   [ -x zig_output/parity_c ] || sh zig_output/verify_parity.sh "$FRAMES" >/dev/null 2>&1 || true
   st=0

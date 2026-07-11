@@ -1,0 +1,8 @@
+# Entry point for the playable build. The real work lives in the C SDL3
+# frontend (frontend/sms_sdl.c) linked with the all-Elisa core objects;
+# Elisa owns the main symbol and immediately hands off.
+@callconv(c)
+extern frontend_main() -> i32
+
+def main() -> i32:
+    return frontend_main()
