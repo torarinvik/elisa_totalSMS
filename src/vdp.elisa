@@ -30,6 +30,7 @@ const OFF_SCHEDULER: usize = 1024
 const OFF_REGION: usize = 95852
 const OFF_PIXELS: usize = 95864
 const OFF_STRIDE: usize = 95872
+const OFF_BPP: usize = 95874
 const OFF_MODE1_MAX: usize = 95875
 const OFF_MODE4_MAX: usize = 95876
 const OFF_SKIP_FRAME: usize = 95878
@@ -1032,6 +1033,47 @@ def vdp_has_interrupt_impl(sms: mutable void&?) -> u8:
 
 # ---------- scanline dispatch ----------
 
+# C: static pixel_width_t SCANLINE_BUFFER[SMS_SCREEN_WIDTH] — used when the
+# frontend bpp is not native 32-bit; rendered lines are then copied into the
+# frame with truncation to the frontend's element width (write_scanline_to_frame).
+struct ScanlineBuf layout(c):
+    px: mutable u32[256]
+
+global SCANLINE_BUFFER: mutable ScanlineBuf = zeroed
+
+# C get_scanline_type: bpp {1,8}->1, {2,15,16}->2, {4,24,32}->4, else -1
+def get_scanline_type(bpp: u8) -> i32:
+    if bpp == 1.u8() or bpp == 8.u8():
+        return 1
+    if bpp == 2.u8() or bpp == 15.u8() or bpp == 16.u8():
+        return 2
+    if bpp == 4.u8() or bpp == 24.u8() or bpp == 32.u8():
+        return 4
+    return -1
+
+def write_scanline_to_frame(sms: mutable void&?, scan: usize, stype: i32, y: u8) -> void:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex:
+        pixptr: usize = get_usize(sms, OFF_PIXELS)
+        stride: u16 = get_u16(sms, OFF_STRIDE)
+        src: mutable u32& = scan.cast[mutable u32&]
+        if stype == 1:
+            # uint8_t* pixels = &((uint8_t*)sms->pixels)[sms->stride * y];
+            d8: mutable u8& = (pixptr + (stride.usize() * y.usize())).cast[mutable u8&]
+            i: mutable u32 = 0.u32()
+            while i < SMS_SCREEN_WIDTH:
+                d8[i.usize()] <- (src[i.usize()] & 255.u32()).u8()
+                i <- i + 1.u32()
+        elif stype == 2:
+            # uint16_t* pixels = ((uint16_t*)sms->pixels) + (sms->stride * y);
+            d16: mutable u16& = (pixptr + ((stride.usize() * y.usize()) * 2.usize())).cast[mutable u16&]
+            i2: mutable u32 = 0.u32()
+            while i2 < SMS_SCREEN_WIDTH:
+                d16[i2.usize()] <- (src[i2.usize()] & 65535.u32()).u16()
+                i2 <- i2 + 1.u32()
+        # stype 4 never reaches here (native path); invalid bpp: C's release
+        # build silently does nothing (assert compiled out) — same here.
+    return
+
 def vdp_render_line(sms: mutable void&?) -> void:
     can Unsafe.PointerCast, Unsafe.UncheckedIndex:
         pixptr: usize = get_usize(sms, OFF_PIXELS)
@@ -1046,7 +1088,11 @@ def vdp_render_line(sms: mutable void&?) -> void:
         prio: mutable u8& = prio_buf.cast[usize].cast[mutable u8&]
 
         stride: u16 = get_u16(sms, OFF_STRIDE)
-        scan: usize = pixptr + ((v.vcount.usize() * stride.usize()) * 4.usize())
+        stype: i32 = get_scanline_type(get_u8(sms, OFF_BPP))
+        scan: mutable usize = (&SCANLINE_BUFFER).cast[usize]
+        if stype == 4:
+            # native width: render directly into the frontend pixel buffer
+            scan <- pixptr + ((v.vcount.usize() * stride.usize()) * 4.usize())
 
         if vdp_is_display_enabled(sms):
             vdp_update_palette(sms)
@@ -1075,6 +1121,8 @@ def vdp_render_line(sms: mutable void&?) -> void:
             while i < SMS_SCREEN_WIDTH:
                 set_pixel(scan, i, colour)
                 i <- i + 1.u32()
+        if stype != 4:
+            write_scanline_to_frame(sms, scan, stype, v.vcount.u8())
         free(prio_buf)
         return
 
