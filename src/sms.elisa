@@ -510,7 +510,7 @@ def sms_parity8(value: u8) -> bool:
     v: mutable u8 = value
     v <- v ^ (v >> 4.u8())
     v <- v & 15.u8()
-    return ((17046.u16() >> v.u16()) & 1.u16()) == 0.u16()
+    return ((27030.u16() >> v.u16()) & 1.u16()) == 0.u16()
 
 def sms_used_sram(sms: void&?) -> bool:
     can Unsafe.PointerCast:

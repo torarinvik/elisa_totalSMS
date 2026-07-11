@@ -169,6 +169,15 @@ const CYC_CB: u8[256] = [
     8, 8, 8, 8, 8, 8, 15, 8, 8, 8, 8, 8, 8, 8, 15, 8,
     8, 8, 8, 8, 8, 8, 15, 8, 8, 8, 8, 8, 8, 8, 15, 8]
 
+# The -O0 codegen emits arena_free calls on zeroed (never-allocated-into)
+# stack region headers; no arena_alloc is ever referenced, so the runtime
+# arena_free would walk a NULL chain and do nothing. Satisfy the symbol with
+# an exact no-op so the object links without the Elisa runtime.
+def arena_free_stub(a: mutable void&?) -> void:
+    return
+
+export fn arena_free(a: mutable void&?) -> void = arena_free_stub
+
 # ---------- struct access helpers ----------
 
 def cpu_of(sms: mutable void&?) -> mutable Z80&:
@@ -671,28 +680,33 @@ def cb_rr(sms: mutable void&?, value: u8) -> u8:
         return rr_base(sms, value, cpu.main.FC)
 
 def cb_rrc(sms: mutable void&?, value: u8) -> u8:
-    return rr_base(sms, value, value & 1.u8())
+    can Unsafe.PointerCast:
+        return rr_base(sms, value, value & 1.u8())
 
 def cb_sla(sms: mutable void&?, value: u8) -> u8:
-    result: u8 = ((value.u32() << 1) & 0xFF).u8()
-    shift_left_flags(sms, result, value)
-    return result
+    can Unsafe.PointerCast:
+        result: u8 = ((value.u32() << 1) & 0xFF).u8()
+        shift_left_flags(sms, result, value)
+        return result
 
 def cb_sra(sms: mutable void&?, value: u8) -> u8:
-    result: u8 = (((value.u32() >> 1) | (value.u32() & 0x80)) & 0xFF).u8()
-    shift_right_flags(sms, result, value)
-    return result
+    can Unsafe.PointerCast:
+        result: u8 = (((value.u32() >> 1) | (value.u32() & 0x80)) & 0xFF).u8()
+        shift_right_flags(sms, result, value)
+        return result
 
 def cb_sll(sms: mutable void&?, value: u8) -> u8:
     # undocumented: shifts in a 1
-    result: u8 = (((value.u32() << 1) | 0x1.u32()) & 0xFF).u8()
-    shift_left_flags(sms, result, value)
-    return result
+    can Unsafe.PointerCast:
+        result: u8 = (((value.u32() << 1) | 0x1.u32()) & 0xFF).u8()
+        shift_left_flags(sms, result, value)
+        return result
 
 def cb_srl(sms: mutable void&?, value: u8) -> u8:
-    result: u8 = (value.u32() >> 1).u8()
-    shift_right_flags(sms, result, value)
-    return result
+    can Unsafe.PointerCast:
+        result: u8 = (value.u32() >> 1).u8()
+        shift_right_flags(sms, result, value)
+        return result
 
 def cb_bit(sms: mutable void&?, value: u8, bitmask: u8) -> void:
     can Unsafe.PointerCast:
@@ -821,7 +835,7 @@ def op_jp_cc(sms: mutable void&?, cond: bool) -> void:
     return
 
 def op_ei(sms: mutable void&?) -> void:
-    can Unsafe.PointerCast:
+    can Unsafe.PointerCast, Unsafe.StaleRef:
         cpu: mutable Z80& = cpu_of(sms)
         cpu.ei_delay <- 1.u8()
         check_for_irq_impl(sms)
@@ -1102,6 +1116,7 @@ def op_ld_a_r(sms: mutable void&?) -> void:
 
 # returns -1 when no writeback (BIT), else the result byte (0..255)
 def cb_dispatch(sms: mutable void&?, opcode: u8, value: u8) -> i32:
+  can Unsafe.PointerCast:
     sel: u8 = (opcode.u32() >> 3).u8() & 0x1F.u8()
     match sel:
         0x00:
@@ -1661,7 +1676,6 @@ def execute(sms: mutable void&?) -> void:
                 op_djnz(sms)
             0x18:
                 op_jr(sms)
-                cpu.PC <- cpu.PC  # keep C shape: JR already advanced
             0xE9:
                 cpu.PC <- get_hl(cpu)
             0xC3:
@@ -1806,7 +1820,7 @@ def is_irq_pending(sms: mutable void&?) -> bool:
         return cpu.IFF1 != 0.u8() and vdp_has_interrupt(sms)
 
 def halt_loop_impl(sms: mutable void&?) -> void:
-    can Unsafe.PointerCast:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex:
         cpu: mutable Z80& = cpu_of(sms)
         sched: mutable Scheduler& = sched_of(sms)
         while frame_end_of(sms) == 0.u8() and cpu.execution_mode == MODE_HALT:
@@ -1826,7 +1840,8 @@ def nmi_impl(sms: mutable void&?) -> void:
     return
 
 def on_halt_event_impl(user: mutable void&?, id: u32, cycles_late: u32) -> void:
-    halt_loop_impl(user)
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex:
+        halt_loop_impl(user)
     return
 
 def on_irq_event_impl(user: mutable void&?, id: u32, cycles_late: u32) -> void:
