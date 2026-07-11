@@ -1,0 +1,834 @@
+# Elisa port of src/core/sms.c — module #7 (top-level core: init/reset/rom load/frame step).
+# SMS_Core is 96032 bytes (bitfield-widened zig_src_patched layout). Rather than
+# modelling the whole struct (most of it belongs to z80/vdp/bus/joypad, ported
+# separately), this module accesses only the fields sms.c itself touches, by
+# OFFSET, computed via a C offsetof oracle against zig_src_patched/core/sms_types.h.
+# See src/joypad.elisa / src/scheduler.elisa for the offset-access idiom.
+
+# ---- absolute byte offsets into struct SMS_Core ----
+const OFF_RMAP: usize = 0
+const OFF_WMAP: usize = 512
+const OFF_SCHED: usize = 1024
+const OFF_CPU: usize = 1056
+const OFF_CPU_EXEC_MODE: usize = 1104
+const OFF_VDP: usize = 1108
+const OFF_VDP_SPRITES: usize = 1116
+const OFF_VDP_NMI_PENDING: usize = 54760
+const OFF_PSG: usize = 54768
+const OFF_CART_SELECTED: usize = 54776
+const OFF_CART: usize = 54784
+const OFF_CART_BIOS: usize = 54824
+const OFF_CART_RAM: usize = 54864
+const OFF_CART_RAM_RAM_SIZE: usize = 32768
+const OFF_CART_RAM_USED: usize = 87632
+const OFF_CART_RAM_DIRTY: usize = 87633
+const OFF_PORT: usize = 87634
+const OFF_PORT_GG: usize = 87634
+const OFF_PORT_A: usize = 87641
+const OFF_PORT_B: usize = 87642
+const OFF_MC: usize = 87643
+const OFF_MC_BIOS_DISABLE: usize = 87647
+const OFF_SYSTEM_RAM: usize = 87649
+const OFF_SYSTEM_RAM_SIZE: usize = 8192
+const OFF_CRC: usize = 95844
+const OFF_SYSTEM: usize = 95848
+const OFF_REGION: usize = 95852
+const OFF_CONSOLE: usize = 95856
+const OFF_PIXELS: usize = 95864
+const OFF_STRIDE: usize = 95872
+const OFF_BPP: usize = 95874
+const OFF_MODE1_MAX: usize = 95875
+const OFF_MODE4_MAX: usize = 95876
+const OFF_SKIP_AUDIO: usize = 95877
+const OFF_SKIP_FRAME: usize = 95878
+const OFF_USE_EXACT_TIMING: usize = 95879
+const OFF_FRAME_END: usize = 95880
+const OFF_FRAME_RUN_UNTIL_VCOUNT: usize = 95881
+const OFF_FRAME_END_CYCLES_LATE: usize = 95884
+const OFF_BUILTIN_PALETTE: usize = 95888
+const OFF_VBLANK_CB: usize = 95952
+const OFF_COLOUR_CB: usize = 95960
+const OFF_APU_CB: usize = 95968
+const OFF_INPUT_CB: usize = 95976
+const OFF_USERDATA: usize = 95984
+const OFF_SAMPLES: usize = 95992
+const OFF_SAMPLE_SIZE: usize = 96000
+const OFF_SAMPLE_FREQ: usize = 96008
+const OFF_VOLUME: usize = 96012
+const OFF_MASTER_VOLUME: usize = 96028
+const SMS_CORE_SIZE: usize = 96032
+
+# cart (SMS_CartRom) field offsets, relative — add to OFF_CART / OFF_CART_BIOS
+const CART_ROM: usize = 0
+const CART_ROM_SIZE: usize = 8
+const CART_ROM_MASK: usize = 16
+const CART_MAPPER_TYPE: usize = 20
+const CART_MAX_BANK_MASK: usize = 33
+const CART_STRUCT_SIZE: usize = 40
+
+const SCHEDULER_TIMEOUT_CYCLES: i32 = 1073741823
+const SCHEDULER_ID_FRAME: u32 = 3
+const SCHEDULER_ID_MAX: u32 = 5
+
+const MAPPER_TYPE_SEGA: i32 = 0
+const MAPPER_TYPE_NONE: i32 = 3
+
+const SMS_SYSTEM_SMS: i32 = 0
+const SMS_SYSTEM_GG: i32 = 1
+const SMS_SYSTEM_SG1000: i32 = 2
+
+const SMS_REGION_NTSC: i32 = 0
+const SMS_REGION_PAL: i32 = 1
+
+const Z80_EXEC_MODE_HALT: i32 = 1
+
+const SN76489_LFSR_TAPPED_SMS: u32 = 9
+const SN76489_LFSR_FEED_SMS: u32 = 15
+const SN76489_LFSR_TAPPED_SG: u32 = 3
+const SN76489_LFSR_FEED_SG: u32 = 14
+
+const SMS_RUN_END_FRAME: i32 = -1
+
+# ---- externs ----
+@callconv(c)
+extern memcpy(dst: mutable void&?, src: mutable void&?, n: usize) -> mutable void&?
+@callconv(c)
+extern memset(dst: mutable void&?, val: i32, n: usize) -> mutable void&?
+@callconv(c)
+extern malloc(size: usize) -> mutable void&?
+@callconv(c)
+extern free(p: mutable void&?) -> void
+
+@callconv(c)
+extern scheduler_init(s: mutable void&?, max_events: u32) -> i32
+@callconv(c)
+extern scheduler_quit(s: mutable void&?) -> void
+@callconv(c)
+extern scheduler_reset(s: mutable void&?, starting_cycles: i32, reset_cb: void&?, user: mutable void&?) -> void
+@callconv(c)
+extern scheduler_fire(s: mutable void&?) -> void
+@callconv(c)
+extern scheduler_add(s: mutable void&?, id: u32, event_time: i32, cb: void&?, user: mutable void&?) -> void
+@callconv(c)
+extern scheduler_add_absolute(s: mutable void&?, id: u32, event_time: i32, cb: void&?, user: mutable void&?) -> void
+@callconv(c)
+extern scheduler_reset_event(s: mutable void&?) -> void
+
+@callconv(c)
+extern psg_init(clock_rate: f64, sample_rate: f64) -> mutable void&?
+@callconv(c)
+extern psg_quit(p: mutable void&?) -> void
+@callconv(c)
+extern psg_reset(p: mutable void&?, lfsr_tapped_bit: u32, lfsr_feed_bit: u32) -> void
+@callconv(c)
+extern psg_set_channel_volume(p: mutable void&?, channel_num: u32, volume: f32) -> void
+@callconv(c)
+extern psg_set_master_volume(p: mutable void&?, volume: f32) -> void
+@callconv(c)
+extern psg_update_timestamp(p: mutable void&?, time: i32) -> void
+@callconv(c)
+extern psg_samples_avaliable(p: void&?) -> i32
+@callconv(c)
+extern psg_end_frame(p: mutable void&?, time: u32) -> void
+@callconv(c)
+extern psg_read_samples(p: mutable void&?, out: mutable void&?, count: i32) -> i32
+@callconv(c)
+extern psg_clear_samples(p: mutable void&?) -> void
+
+@callconv(c)
+extern z80_init(sms: mutable void&?) -> void
+@callconv(c)
+extern z80_run(sms: mutable void&?) -> void
+@callconv(c)
+extern z80_halt_loop(sms: mutable void&?) -> void
+@callconv(c)
+extern vdp_init(sms: mutable void&?) -> void
+@callconv(c)
+extern mapper_init(sms: mutable void&?) -> void
+@callconv(c)
+extern mapper_is_sram_mapped(sms: void&?) -> bool
+@callconv(c)
+extern rom_database_find_entry(entry: mutable void&?, crc: u32) -> bool
+
+# ---- generic offset accessors ----
+def get_u8(base: usize, off: usize) -> u8:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex:
+        r: mutable u8& = (base + off).cast[mutable u8&]
+        return r[0.usize()]
+
+def set_u8(base: usize, off: usize, v: u8) -> void:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex:
+        r: mutable u8& = (base + off).cast[mutable u8&]
+        r[0.usize()] <- v
+    return
+
+def get_u16(base: usize, off: usize) -> u16:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex:
+        r: mutable u16& = (base + off).cast[mutable u16&]
+        return r[0.usize()]
+
+def set_u16(base: usize, off: usize, v: u16) -> void:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex:
+        r: mutable u16& = (base + off).cast[mutable u16&]
+        r[0.usize()] <- v
+    return
+
+def get_u32(base: usize, off: usize) -> u32:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex:
+        r: mutable u32& = (base + off).cast[mutable u32&]
+        return r[0.usize()]
+
+def set_u32(base: usize, off: usize, v: u32) -> void:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex:
+        r: mutable u32& = (base + off).cast[mutable u32&]
+        r[0.usize()] <- v
+    return
+
+def get_i32(base: usize, off: usize) -> i32:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex:
+        r: mutable i32& = (base + off).cast[mutable i32&]
+        return r[0.usize()]
+
+def set_i32(base: usize, off: usize, v: i32) -> void:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex:
+        r: mutable i32& = (base + off).cast[mutable i32&]
+        r[0.usize()] <- v
+    return
+
+def get_usize(base: usize, off: usize) -> usize:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex:
+        r: mutable usize& = (base + off).cast[mutable usize&]
+        return r[0.usize()]
+
+def set_usize(base: usize, off: usize, v: usize) -> void:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex:
+        r: mutable usize& = (base + off).cast[mutable usize&]
+        r[0.usize()] <- v
+    return
+
+def get_f32(base: usize, off: usize) -> f32:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex:
+        r: mutable f32& = (base + off).cast[mutable f32&]
+        return r[0.usize()]
+
+def set_f32(base: usize, off: usize, v: f32) -> void:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex:
+        r: mutable f32& = (base + off).cast[mutable f32&]
+        r[0.usize()] <- v
+    return
+
+def sub_ptr(base: usize, off: usize) -> mutable void&?:
+    can Unsafe.PointerCast:
+        return (base + off).cast[mutable void&?]
+
+def b2u8(c: bool) -> u8:
+    if c:
+        return 1.u8()
+    return 0.u8()
+
+def is_null(p: void&?) -> bool:
+    can Unsafe.PointerCast:
+        return p.cast[usize] == 0.usize()
+
+# ---- scheduler.h inline helpers (must be reimplemented here — the header
+# versions get compiled into the C/Zig callers of these object files, but this
+# module needs them too, reading the Scheduler sub-struct at OFF_SCHED). ----
+def sched_should_fire(base: usize) -> bool:
+    cycles: i32 = get_i32(base, OFF_SCHED)
+    next_id: u32 = get_u32(base, OFF_SCHED + 4.usize())
+    events_ptr: usize = get_usize(base, OFF_SCHED + 8.usize())
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex:
+        r: mutable i32& = (events_ptr + (next_id.usize() * 4.usize())).cast[mutable i32&]
+        t: i32 = r[0.usize()]
+        return t <= cycles
+
+def sched_get_ticks(base: usize) -> i32:
+    return get_i32(base, OFF_SCHED)
+
+# ---- crc32 ----
+def sms_crc32_impl(data: void&?, size: usize) -> u32:
+    if is_null(data):
+        return 0.u32()
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex:
+        base: usize = data.cast[usize]
+        crc: mutable u32 = 4294967295.u32()
+        i: mutable usize = 0.usize()
+        while i < size:
+            byte: u32 = get_u8(base, i).u32()
+            crc <- crc ^ byte
+            j: mutable i32 = 7
+            while j >= 0:
+                mask: u32 = 0.u32() - (crc & 1.u32())
+                crc <- (crc >> 1.u32()) ^ (3988292384.u32() & mask)
+                j <- j - 1
+            i <- i + 1.usize()
+        return crc ^ 4294967295.u32()
+
+# ---- rom header parsing ----
+def magic_matches(base: usize, off: usize) -> bool:
+    magic: u8[8] = [84.u8(), 77.u8(), 82.u8(), 32.u8(), 83.u8(), 69.u8(), 71.u8(), 65.u8()]  # "TMR SEGA"
+    can Unsafe.UncheckedIndex:
+        i: mutable usize = 0.usize()
+        while i < 8.usize():
+            if get_u8(base, off + i) != magic[i]:
+                return false
+            i <- i + 1.usize()
+        return true
+
+def find_rom_header_offset(data: void&?) -> u16:
+    if is_null(data):
+        return 0.u16()
+    can Unsafe.PointerCast:
+        base: usize = data.cast[usize]
+        if magic_matches(base, 32752.usize()):  # 0x7FF0
+            return 32752.u16()
+        if magic_matches(base, 16368.usize()):  # 0x3FF0
+            return 16368.u16()
+        if magic_matches(base, 8176.usize()):   # 0x1FF0
+            return 8176.u16()
+        return 0.u16()
+
+def valid_rom_size(v: u8) -> bool:
+    if v == 12.u8(): return true
+    if v == 14.u8(): return true
+    if v == 15.u8(): return true
+    if v == 0.u8(): return true
+    if v == 1.u8(): return true
+    return false
+
+# ---- cart setup ----
+def setup_cart(base: usize, cart_off: usize, rom: usize, size: usize) -> void:
+    if rom == 0.usize() or size < 1024.usize():
+        set_usize(base, cart_off + CART_ROM, 0.usize())
+        set_usize(base, cart_off + CART_ROM_SIZE, 0.usize())
+        set_u32(base, cart_off + CART_ROM_MASK, 1.u32())
+        set_u8(base, cart_off + CART_MAX_BANK_MASK, 1.u8())
+    else:
+        set_usize(base, cart_off + CART_ROM, rom)
+        set_usize(base, cart_off + CART_ROM_SIZE, size)
+        set_u32(base, cart_off + CART_ROM_MASK, (size / 1024.usize()).u32())
+        set_u8(base, cart_off + CART_MAX_BANK_MASK, (size / 16384.usize()).u8())
+    return
+
+# ---- audio init ----
+def target_fps_impl(region: i32, use_exact_timing: bool) -> f64:
+    if use_exact_timing:
+        if region == SMS_REGION_PAL:
+            return 49.701459
+        return 59.922743
+    if region == SMS_REGION_PAL:
+        return 50.0
+    return 60.0
+
+def cycles_per_frame_region_impl(region: i32) -> usize:
+    if region == SMS_REGION_PAL:
+        return 71364.usize()
+    return 59736.usize()
+
+def init_audio(sms: mutable void&?, freq: u32) -> bool:
+    can Unsafe.PointerCast:
+        base: usize = sms.cast[usize]
+        set_u32(base, OFF_SAMPLE_FREQ, freq)
+        psg_quit(get_usize(base, OFF_PSG).cast[mutable void&?])
+        region: i32 = get_i32(base, OFF_REGION)
+        use_exact: bool = get_u8(base, OFF_USE_EXACT_TIMING) != 0.u8()
+        cpu_clock: f64 = target_fps_impl(region, use_exact) * (cycles_per_frame_region_impl(region).f64())
+        psg: mutable void&? = psg_init(cpu_clock, freq.f64())
+        if is_null(psg):
+            return false
+        set_usize(base, OFF_PSG, psg.cast[usize])
+        master_vol: f32 = get_f32(base, OFF_MASTER_VOLUME)
+        psg_set_master_volume(psg, master_vol)
+        i: mutable u32 = 0.u32()
+        while i < 4.u32():
+            vol: f32 = get_f32(base, OFF_VOLUME + (i.usize() * 4.usize()))
+            psg_set_channel_volume(psg, i, vol)
+            i <- i + 1.u32()
+        return true
+
+def psg_ptr_of(base: usize) -> mutable void&?:
+    can Unsafe.PointerCast:
+        return get_usize(base, OFF_PSG).cast[mutable void&?]
+
+# ---- scheduler event callbacks ----
+def frame_event_impl(user: mutable void&?, id: u32, late: u32) -> void:
+    can Unsafe.PointerCast:
+        base: usize = user.cast[usize]
+        set_u8(base, OFF_FRAME_END, 1.u8())
+        set_i32(base, OFF_FRAME_END_CYCLES_LATE, late.i32())
+    return
+
+def timeout_event_impl(user: mutable void&?, id: u32, late: u32) -> void:
+    can Unsafe.PointerCast:
+        base: usize = user.cast[usize]
+        psg_update_timestamp(psg_ptr_of(base), 0 - SCHEDULER_TIMEOUT_CYCLES)
+        scheduler_reset_event(sub_ptr(base, OFF_SCHED))
+        scheduler_add_absolute(sub_ptr(base, OFF_SCHED), id, SCHEDULER_TIMEOUT_CYCLES, timeout_event_impl.cast[void&?], user)
+    return
+
+# ---- simple accessors ----
+def sms_get_skip_audio(sms: void&?) -> bool:
+    can Unsafe.PointerCast:
+        return get_u8(sms.cast[usize], OFF_SKIP_AUDIO) != 0.u8()
+
+def sms_get_skip_frame(sms: void&?) -> bool:
+    can Unsafe.PointerCast:
+        return get_u8(sms.cast[usize], OFF_SKIP_FRAME) != 0.u8()
+
+def sms_skip_audio(sms: mutable void&?, enable: bool) -> void:
+    can Unsafe.PointerCast:
+        set_u8(sms.cast[usize], OFF_SKIP_AUDIO, b2u8(enable))
+    return
+
+def sms_skip_frame(sms: mutable void&?, enable: bool) -> void:
+    can Unsafe.PointerCast:
+        set_u8(sms.cast[usize], OFF_SKIP_FRAME, b2u8(enable))
+    return
+
+def sms_set_system_type(sms: mutable void&?, system: i32) -> void:
+    can Unsafe.PointerCast:
+        set_i32(sms.cast[usize], OFF_SYSTEM, system)
+    return
+
+def sms_get_system_type(sms: void&?) -> i32:
+    can Unsafe.PointerCast:
+        return get_i32(sms.cast[usize], OFF_SYSTEM)
+
+def sms_is_system_type_sms(sms: void&?) -> bool:
+    return sms_get_system_type(sms) == SMS_SYSTEM_SMS
+
+def sms_is_system_type_gg(sms: void&?) -> bool:
+    return sms_get_system_type(sms) == SMS_SYSTEM_GG
+
+def sms_is_system_type_sg(sms: void&?) -> bool:
+    return sms_get_system_type(sms) == SMS_SYSTEM_SG1000
+
+def sms_has_bios(sms: void&?) -> bool:
+    can Unsafe.PointerCast:
+        base: usize = sms.cast[usize]
+        rom: usize = get_usize(base, OFF_CART_BIOS + CART_ROM)
+        size: usize = get_usize(base, OFF_CART_BIOS + CART_ROM_SIZE)
+        return rom != 0.usize() and size >= 1024.usize() and size <= 4194304.usize()
+
+def sms_has_rom(sms: void&?) -> bool:
+    can Unsafe.PointerCast:
+        return get_usize(sms.cast[usize], OFF_CART + CART_ROM) != 0.usize()
+
+def sms_cycles_per_frame(sms: void&?) -> usize:
+    can Unsafe.PointerCast:
+        return cycles_per_frame_region_impl(get_i32(sms.cast[usize], OFF_REGION))
+
+def sms_cycles_per_frame_region(region: i32) -> usize:
+    return cycles_per_frame_region_impl(region)
+
+def sms_set_use_exact_timing(sms: mutable void&?, enable: bool) -> void:
+    # NOTE: replicates a real bug in sms.c — `enable` is ignored, always sets true.
+    can Unsafe.PointerCast:
+        set_u8(sms.cast[usize], OFF_USE_EXACT_TIMING, 1.u8())
+    return
+
+def sms_target_fps(sms: void&?) -> f64:
+    can Unsafe.PointerCast:
+        base: usize = sms.cast[usize]
+        region: i32 = get_i32(base, OFF_REGION)
+        use_exact: bool = get_u8(base, OFF_USE_EXACT_TIMING) != 0.u8()
+        return target_fps_impl(region, use_exact)
+
+def sms_target_fps_region(region: i32, use_exact_timing: bool) -> f64:
+    return target_fps_impl(region, use_exact_timing)
+
+def sms_set_mode1_max_sprites(sms: mutable void&?, value: u8) -> void:
+    can Unsafe.PointerCast:
+        base: usize = sms.cast[usize]
+        if value > 16.u8():
+            set_u8(base, OFF_MODE1_MAX, 16.u8())
+        else:
+            set_u8(base, OFF_MODE1_MAX, value)
+    return
+
+def sms_set_mode4_max_sprites(sms: mutable void&?, value: u8) -> void:
+    can Unsafe.PointerCast:
+        base: usize = sms.cast[usize]
+        if value > 16.u8():
+            set_u8(base, OFF_MODE4_MAX, 16.u8())
+        else:
+            set_u8(base, OFF_MODE4_MAX, value)
+    return
+
+def sms_set_pixels(sms: mutable void&?, pixels: mutable void&?, stride: u16, bpp: u8) -> void:
+    can Unsafe.PointerCast:
+        base: usize = sms.cast[usize]
+        set_usize(base, OFF_PIXELS, pixels.cast[usize])
+        set_u16(base, OFF_STRIDE, stride)
+        set_u8(base, OFF_BPP, bpp)
+    return
+
+def sms_set_builtin_palette(sms: mutable void&?, palette: void&?) -> void:
+    can Unsafe.PointerCast:
+        base: usize = sms.cast[usize]
+        _ = memcpy(sub_ptr(base, OFF_BUILTIN_PALETTE), palette.cast[usize].cast[mutable void&?], 64.usize())
+    return
+
+def sms_set_userdata(sms: mutable void&?, userdata: mutable void&?) -> void:
+    can Unsafe.PointerCast:
+        set_usize(sms.cast[usize], OFF_USERDATA, userdata.cast[usize])
+    return
+
+def sms_set_apu_callback(sms: mutable void&?, cb: void&?, data: mutable void&?, size: usize, freq: u32) -> bool:
+    can Unsafe.PointerCast:
+        base: usize = sms.cast[usize]
+        if (not is_null(cb)) and freq != 0.u32() and (not is_null(data)) and size != 0.usize():
+            if not init_audio(sms, freq):
+                return false
+            if sms_is_system_type_sg(sms):
+                psg_reset(psg_ptr_of(base), SN76489_LFSR_TAPPED_SG, SN76489_LFSR_FEED_SG)
+            else:
+                psg_reset(psg_ptr_of(base), SN76489_LFSR_TAPPED_SMS, SN76489_LFSR_FEED_SMS)
+            set_usize(base, OFF_APU_CB, cb.cast[usize])
+            set_usize(base, OFF_SAMPLES, data.cast[usize])
+            set_usize(base, OFF_SAMPLE_SIZE, size)
+        else:
+            set_usize(base, OFF_APU_CB, 0.usize())
+        return true
+
+def sms_set_vblank_callback(sms: mutable void&?, cb: void&?) -> void:
+    can Unsafe.PointerCast:
+        set_usize(sms.cast[usize], OFF_VBLANK_CB, cb.cast[usize])
+    return
+
+def sms_set_colour_callback(sms: mutable void&?, cb: void&?) -> void:
+    can Unsafe.PointerCast:
+        set_usize(sms.cast[usize], OFF_COLOUR_CB, cb.cast[usize])
+    return
+
+def sms_set_input_callback(sms: mutable void&?, cb: void&?) -> void:
+    can Unsafe.PointerCast:
+        set_usize(sms.cast[usize], OFF_INPUT_CB, cb.cast[usize])
+    return
+
+def sms_parity8(value: u8) -> bool:
+    v: mutable u8 = value
+    v <- v ^ (v >> 4.u8())
+    v <- v & 15.u8()
+    return ((17046.u16() >> v.u16()) & 1.u16()) == 0.u16()
+
+def sms_used_sram(sms: void&?) -> bool:
+    can Unsafe.PointerCast:
+        return get_u8(sms.cast[usize], OFF_CART_RAM + OFF_CART_RAM_RAM_SIZE) != 0.u8()
+
+def sms_is_sram_dirty(sms: mutable void&?, clear: bool) -> bool:
+    can Unsafe.PointerCast:
+        base: usize = sms.cast[usize]
+        flag: bool = get_u8(base, OFF_CART_RAM_DIRTY) != 0.u8()
+        if clear:
+            set_u8(base, OFF_CART_RAM_DIRTY, b2u8(mapper_is_sram_mapped(sms)))
+        return flag
+
+def sms_loadsave(sms: mutable void&?, data: void&?, size: usize) -> bool:
+    if is_null(data) or size == 0.usize() or size != OFF_CART_RAM_RAM_SIZE.usize():
+        return false
+    can Unsafe.PointerCast:
+        base: usize = sms.cast[usize]
+        _ = memcpy(sub_ptr(base, OFF_CART_RAM), data.cast[usize].cast[mutable void&?], size)
+        return true
+
+# ---- init / reset / quit ----
+def sms_init_impl(sms: mutable void&?) -> bool:
+    if is_null(sms):
+        return false
+    can Unsafe.PointerCast:
+        base: usize = sms.cast[usize]
+        _ = memset(sms, 0, SMS_CORE_SIZE)
+
+        sms_set_mode1_max_sprites(sms, 4.u8())
+        sms_set_mode4_max_sprites(sms, 8.u8())
+
+        set_i32(base, OFF_REGION, SMS_REGION_NTSC)
+        set_i32(base, OFF_CONSOLE, 0)
+
+        set_f32(base, OFF_MASTER_VOLUME, 0.5)
+        i: mutable u32 = 0.u32()
+        while i < 4.u32():
+            set_f32(base, OFF_VOLUME + (i.usize() * 4.usize()), 1.0)
+            i <- i + 1.u32()
+
+        if scheduler_init(sub_ptr(base, OFF_SCHED), SCHEDULER_ID_MAX) != 0:
+            return false
+
+        if not init_audio(sms, 48000.u32()):
+            return false
+
+        setup_cart(base, OFF_CART, 0.usize(), 0.usize())
+        setup_cart(base, OFF_CART_BIOS, 0.usize(), 0.usize())
+
+        return true
+
+def sms_quit_impl(sms: mutable void&?) -> void:
+    if is_null(sms):
+        return
+    can Unsafe.PointerCast:
+        base: usize = sms.cast[usize]
+        psg_quit(psg_ptr_of(base))
+        scheduler_quit(sub_ptr(base, OFF_SCHED))
+        _ = memset(sms, 0, SMS_CORE_SIZE)
+    return
+
+def sms_reset_impl(sms: mutable void&?) -> void:
+    can Unsafe.PointerCast:
+        base: usize = sms.cast[usize]
+        set_i32(base, OFF_FRAME_END_CYCLES_LATE, 0)
+        _ = memset(sub_ptr(base, OFF_RMAP), 0, 512.usize())
+        _ = memset(sub_ptr(base, OFF_WMAP), 0, 512.usize())
+        _ = memset(sub_ptr(base, OFF_CPU), 0, (OFF_VDP - OFF_CPU))
+        _ = memset(sub_ptr(base, OFF_VDP), 0, (OFF_PSG - OFF_VDP))
+        _ = memset(sub_ptr(base, OFF_PORT), 0, (OFF_MC - OFF_PORT))
+        _ = memset(sub_ptr(base, OFF_SYSTEM_RAM), 0, OFF_SYSTEM_RAM_SIZE.usize())
+
+        scheduler_reset(sub_ptr(base, OFF_SCHED), 0, timeout_event_impl.cast[void&?], sms)
+
+        z80_init(sms)
+        if sms_is_system_type_sg(sms):
+            psg_reset(psg_ptr_of(base), SN76489_LFSR_TAPPED_SG, SN76489_LFSR_FEED_SG)
+        else:
+            psg_reset(psg_ptr_of(base), SN76489_LFSR_TAPPED_SMS, SN76489_LFSR_FEED_SMS)
+        psg_set_master_volume(psg_ptr_of(base), 0.5)
+        vdp_init(sms)
+
+        _ = memset(sub_ptr(base, OFF_MC), 0, (OFF_SYSTEM_RAM - OFF_MC))
+        _ = memset(sub_ptr(base, OFF_SYSTEM_RAM), 255, OFF_SYSTEM_RAM_SIZE.usize())
+
+        if not sms_has_bios(sms):
+            set_u8(base, OFF_MC_BIOS_DISABLE, 1.u8())
+
+        set_u8(base, OFF_PORT_A, 255.u8())
+        set_u8(base, OFF_PORT_B, 255.u8())
+
+        if sms_is_system_type_gg(sms):
+            set_u8(base, OFF_PORT_GG + 0.usize(), 192.u8())
+            set_u8(base, OFF_PORT_GG + 1.usize(), 127.u8())
+            set_u8(base, OFF_PORT_GG + 2.usize(), 255.u8())
+            set_u8(base, OFF_PORT_GG + 3.usize(), 0.u8())
+            set_u8(base, OFF_PORT_GG + 4.usize(), 255.u8())
+            set_u8(base, OFF_PORT_GG + 5.usize(), 0.u8())
+            set_u8(base, OFF_PORT_GG + 6.usize(), 255.u8())
+    return
+
+# ---- rom loading ----
+def sg_loadrom(sms: mutable void&?, rom: void&?, size: usize, system_hint: i32) -> bool:
+    can Unsafe.PointerCast:
+        base: usize = sms.cast[usize]
+        setup_cart(base, OFF_CART, rom.cast[usize], size)
+        set_u32(base, OFF_CRC, sms_crc32_impl(rom, size))
+        sms_set_system_type(sms, system_hint)
+        sms_reset_impl(sms)
+        set_i32(base, OFF_CART + CART_MAPPER_TYPE, MAPPER_TYPE_NONE)
+        mapper_init(sms)
+        return true
+
+# entry_base: pointer (as usize) to an 8-byte struct RomEntry {u32 crc; u16 ram; u8 map; u8 sys;}
+def loadrom2(sms: mutable void&?, entry_base: usize, rom: void&?, size: usize) -> bool:
+    can Unsafe.PointerCast:
+        base: usize = sms.cast[usize]
+        setup_cart(base, OFF_CART, rom.cast[usize], size)
+        set_u32(base, OFF_CRC, get_u32(entry_base, 0.usize()))
+        sms_set_system_type(sms, get_u8(entry_base, 7.usize()).i32())
+        sms_reset_impl(sms)
+        set_i32(base, OFF_CART + CART_MAPPER_TYPE, get_u8(entry_base, 6.usize()).i32())
+        mapper_init(sms)
+        return true
+
+def sms_loadbios(sms: mutable void&?, bios: void&?, size: usize) -> bool:
+    can Unsafe.PointerCast:
+        base: usize = sms.cast[usize]
+        setup_cart(base, OFF_CART_BIOS, bios.cast[usize], size)
+        if find_rom_header_offset(bios) != 0.u16():
+            set_i32(base, OFF_CART_BIOS + CART_MAPPER_TYPE, MAPPER_TYPE_SEGA)
+        else:
+            set_i32(base, OFF_CART_BIOS + CART_MAPPER_TYPE, MAPPER_TYPE_NONE)
+        return true
+
+def sms_loadrom(sms: mutable void&?, rom: void&?, size: usize) -> bool:
+    return sms_loadromEx_impl(sms, rom, size, -1, -1, -1)
+
+def sms_loadromEx_impl(sms: mutable void&?, rom: void&?, size: usize, system: i32, region_in: i32, console_in: i32) -> bool:
+    can Unsafe.PointerCast:
+        base: usize = sms.cast[usize]
+
+        region: mutable i32 = region_in
+        if region == -1:
+            region <- SMS_REGION_NTSC
+        console: mutable i32 = console_in
+        if console == -1:
+            console <- 0
+
+        if region != get_i32(base, OFF_REGION):
+            set_i32(base, OFF_REGION, region)
+            if not init_audio(sms, get_u32(base, OFF_SAMPLE_FREQ)):
+                return false
+
+        set_i32(base, OFF_CONSOLE, console)
+
+        if is_null(rom) or size == 0.usize():
+            setup_cart(base, OFF_CART, 0.usize(), 0.usize())
+            return true
+
+        entry_ptr: mutable void&? = malloc(8.usize())
+        _ = memset(entry_ptr, 0, 8.usize())
+        entry_base: usize = entry_ptr.cast[usize]
+        crc: u32 = sms_crc32_impl(rom, size)
+
+        found: bool = rom_database_find_entry(entry_ptr, crc)
+        if found:
+            result: bool = loadrom2(sms, entry_base, rom, size)
+            free(entry_ptr)
+            return result
+        free(entry_ptr)
+
+        if system == SMS_SYSTEM_SG1000:
+            return sg_loadrom(sms, rom, size, system)
+
+        header_offset: u16 = find_rom_header_offset(rom)
+        if header_offset == 0.u16():
+            return false
+
+        rom_base: usize = rom.cast[usize]
+        # SMS_parse_rom_header: magic(8) + pad(2) + checksum(2) => last_4 at +12
+        last4_off: usize = header_offset.usize() + 12.usize()
+        last_4: u32 = get_u32(rom_base, last4_off)
+        rom_size_field: u8 = ((last_4 >> 24.u32()) & 15.u32()).u8()
+        region_code: u8 = ((last_4 >> 28.u32()) & 15.u32()).u8()
+
+        if not valid_rom_size(rom_size_field):
+            return false
+
+        setup_cart(base, OFF_CART, rom.cast[usize], size)
+        set_u32(base, OFF_CRC, crc)
+
+        if system != -1:
+            sms_set_system_type(sms, system)
+        elif region_code == 5.u8() or region_code == 6.u8() or region_code == 7.u8():
+            sms_set_system_type(sms, SMS_SYSTEM_GG)
+        else:
+            sms_set_system_type(sms, SMS_SYSTEM_SMS)
+
+        sms_reset_impl(sms)
+
+        set_i32(base, OFF_CART + CART_MAPPER_TYPE, MAPPER_TYPE_SEGA)
+        mapper_init(sms)
+
+        return true
+
+# ---- frame stepping ----
+def sms_run_impl(sms: mutable void&?, cycles_in: i32) -> void:
+    can Unsafe.PointerCast:
+        base: usize = sms.cast[usize]
+        set_u8(base, OFF_FRAME_END, 0.u8())
+        run_until_vcount: bool = cycles_in == SMS_RUN_END_FRAME
+        set_u8(base, OFF_FRAME_RUN_UNTIL_VCOUNT, b2u8(run_until_vcount))
+
+        cycles: mutable i32 = cycles_in
+        if not run_until_vcount:
+            cycles <- cycles - get_i32(base, OFF_FRAME_END_CYCLES_LATE)
+            scheduler_add(sub_ptr(base, OFF_SCHED), SCHEDULER_ID_FRAME, cycles, frame_event_impl.cast[void&?], sms)
+
+        if get_i32(base, OFF_CPU_EXEC_MODE) == Z80_EXEC_MODE_HALT:
+            z80_halt_loop(sms)
+
+        if get_u8(base, OFF_FRAME_END) == 0.u8():
+            while true:
+                z80_run(sms)
+                if sched_should_fire(base):
+                    scheduler_fire(sub_ptr(base, OFF_SCHED))
+                    if get_i32(base, OFF_CPU_EXEC_MODE) == Z80_EXEC_MODE_HALT:
+                        z80_halt_loop(sms)
+                    if get_u8(base, OFF_FRAME_END) != 0.u8():
+                        break
+
+        psg: mutable void&? = psg_ptr_of(base)
+        psg_end_frame(psg, sched_get_ticks(base).u32())
+
+        apu_cb: usize = get_usize(base, OFF_APU_CB)
+        samples: usize = get_usize(base, OFF_SAMPLES)
+        sample_size: usize = get_usize(base, OFF_SAMPLE_SIZE)
+
+        if apu_cb != 0.usize() and samples != 0.usize() and sample_size != 0.usize():
+            while psg_samples_avaliable(psg) != 0:
+                sample_count: u32 = psg_read_samples(psg, samples.cast[mutable void&?], sample_size.i32()).u32()
+                if get_u8(base, OFF_SKIP_AUDIO) == 0.u8():
+                    userdata: mutable void&? = get_usize(base, OFF_USERDATA).cast[mutable void&?]
+                    f: fn(mutable void&?, mutable void&?, u32) -> void = apu_cb.cast[fn(mutable void&?, mutable void&?, u32) -> void]
+                    f(userdata, samples.cast[mutable void&?], sample_count)
+        else:
+            psg_clear_samples(psg)
+    return
+
+# ---- C-ABI wrappers (bool is not a C-ABI-compatible export type here; use u8) ----
+def w_get_skip_audio(sms: void&?) -> u8: return b2u8(sms_get_skip_audio(sms))
+def w_get_skip_frame(sms: void&?) -> u8: return b2u8(sms_get_skip_frame(sms))
+def w_skip_audio(sms: mutable void&?, enable: u8) -> void:
+    sms_skip_audio(sms, enable != 0.u8())
+    return
+def w_skip_frame(sms: mutable void&?, enable: u8) -> void:
+    sms_skip_frame(sms, enable != 0.u8())
+    return
+def w_is_system_type_sms(sms: void&?) -> u8: return b2u8(sms_is_system_type_sms(sms))
+def w_is_system_type_gg(sms: void&?) -> u8: return b2u8(sms_is_system_type_gg(sms))
+def w_is_system_type_sg(sms: void&?) -> u8: return b2u8(sms_is_system_type_sg(sms))
+def w_init(sms: mutable void&?) -> u8: return b2u8(sms_init_impl(sms))
+def w_has_bios(sms: void&?) -> u8: return b2u8(sms_has_bios(sms))
+def w_has_rom(sms: void&?) -> u8: return b2u8(sms_has_rom(sms))
+def w_set_use_exact_timing(sms: mutable void&?, enable: u8) -> void:
+    sms_set_use_exact_timing(sms, enable != 0.u8())
+    return
+def w_target_fps_region(region: i32, use_exact_timing: u8) -> f64:
+    return target_fps_impl(region, use_exact_timing != 0.u8())
+def w_loadbios(sms: mutable void&?, bios: void&?, size: usize) -> u8: return b2u8(sms_loadbios(sms, bios, size))
+def w_loadrom(sms: mutable void&?, rom: void&?, size: usize) -> u8: return b2u8(sms_loadrom(sms, rom, size))
+def w_loadromEx(sms: mutable void&?, rom: void&?, size: usize, system: i32, region: i32, console: i32) -> u8:
+    return b2u8(sms_loadromEx_impl(sms, rom, size, system, region, console))
+def w_loadsave(sms: mutable void&?, data: void&?, size: usize) -> u8: return b2u8(sms_loadsave(sms, data, size))
+def w_used_sram(sms: void&?) -> u8: return b2u8(sms_used_sram(sms))
+def w_is_sram_dirty(sms: mutable void&?, clear: u8) -> u8: return b2u8(sms_is_sram_dirty(sms, clear != 0.u8()))
+def w_set_apu_callback(sms: mutable void&?, cb: void&?, data: mutable void&?, size: usize, freq: u32) -> u8:
+    return b2u8(sms_set_apu_callback(sms, cb, data, size, freq))
+def w_parity8(value: u8) -> u8: return b2u8(sms_parity8(value))
+
+# ---- exports ----
+export fn SMS_crc32(data: void&?, size: usize) -> u32 = sms_crc32_impl
+export fn SMS_get_skip_audio(sms: void&?) -> u8 = w_get_skip_audio
+export fn SMS_get_skip_frame(sms: void&?) -> u8 = w_get_skip_frame
+export fn SMS_skip_audio(sms: mutable void&?, enable: u8) -> void = w_skip_audio
+export fn SMS_skip_frame(sms: mutable void&?, enable: u8) -> void = w_skip_frame
+export fn SMS_set_system_type(sms: mutable void&?, system: i32) -> void = sms_set_system_type
+export fn SMS_get_system_type(sms: void&?) -> i32 = sms_get_system_type
+export fn SMS_is_system_type_sms(sms: void&?) -> u8 = w_is_system_type_sms
+export fn SMS_is_system_type_gg(sms: void&?) -> u8 = w_is_system_type_gg
+export fn SMS_is_system_type_sg(sms: void&?) -> u8 = w_is_system_type_sg
+export fn SMS_init(sms: mutable void&?) -> u8 = w_init
+export fn SMS_quit(sms: mutable void&?) -> void = sms_quit_impl
+export fn SMS_reset(sms: mutable void&?) -> void = sms_reset_impl
+export fn SMS_has_bios(sms: void&?) -> u8 = w_has_bios
+export fn SMS_has_rom(sms: void&?) -> u8 = w_has_rom
+export fn SMS_cycles_per_frame(sms: void&?) -> usize = sms_cycles_per_frame
+export fn SMS_cycles_per_frame_region(region: i32) -> usize = sms_cycles_per_frame_region
+export fn SMS_set_use_exact_timing(sms: mutable void&?, enable: u8) -> void = w_set_use_exact_timing
+export fn SMS_target_fps(sms: void&?) -> f64 = sms_target_fps
+export fn SMS_target_fps_region(region: i32, use_exact_timing: u8) -> f64 = w_target_fps_region
+export fn SMS_loadbios(sms: mutable void&?, bios: void&?, size: usize) -> u8 = w_loadbios
+export fn SMS_loadrom(sms: mutable void&?, rom: void&?, size: usize) -> u8 = w_loadrom
+export fn SMS_loadromEx(sms: mutable void&?, rom: void&?, size: usize, system: i32, region: i32, console: i32) -> u8 = w_loadromEx
+export fn SMS_loadsave(sms: mutable void&?, data: void&?, size: usize) -> u8 = w_loadsave
+export fn SMS_used_sram(sms: void&?) -> u8 = w_used_sram
+export fn SMS_is_sram_dirty(sms: mutable void&?, clear: u8) -> u8 = w_is_sram_dirty
+export fn SMS_set_mode1_max_sprites(sms: mutable void&?, value: u8) -> void = sms_set_mode1_max_sprites
+export fn SMS_set_mode4_max_sprites(sms: mutable void&?, value: u8) -> void = sms_set_mode4_max_sprites
+export fn SMS_set_pixels(sms: mutable void&?, pixels: mutable void&?, stride: u16, bpp: u8) -> void = sms_set_pixels
+export fn SMS_set_builtin_palette(sms: mutable void&?, palette: void&?) -> void = sms_set_builtin_palette
+export fn SMS_set_userdata(sms: mutable void&?, userdata: mutable void&?) -> void = sms_set_userdata
+export fn SMS_set_apu_callback(sms: mutable void&?, cb: void&?, data: mutable void&?, size: usize, freq: u32) -> u8 = w_set_apu_callback
+export fn SMS_set_vblank_callback(sms: mutable void&?, cb: void&?) -> void = sms_set_vblank_callback
+export fn SMS_set_colour_callback(sms: mutable void&?, cb: void&?) -> void = sms_set_colour_callback
+export fn SMS_set_input_callback(sms: mutable void&?, cb: void&?) -> void = sms_set_input_callback
+export fn SMS_parity8(value: u8) -> u8 = w_parity8
+export fn SMS_run(sms: mutable void&?, cycles_in: i32) -> void = sms_run_impl
+export fn timeout_event(user: mutable void&?, id: u32, late: u32) -> void = timeout_event_impl

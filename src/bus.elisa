@@ -1,0 +1,750 @@
+# Elisa port of src/core/sms_bus.c — module: memory bus / mappers / IO.
+# SMS_Core fields are accessed by OFFSET against the bitfield-WIDENED
+# zig_src_patched layout (offsetof oracle; anchors verified: cpu@1056,
+# gg_regs@87634, port.a@87641, sizeof=96032). Regenerate if layout changes.
+
+const OFF_RMAP: usize = 0            # const u8* rmap[64]
+const OFF_WMAP: usize = 512          # u8* wmap[64]
+const OFF_SCHED: usize = 1024        # struct Scheduler (cycles is first field, i32)
+const OFF_PSG: usize = 54768         # Sn76489*
+const OFF_CART_SEL: usize = 54776    # SMS_CartRom*
+const OFF_CART: usize = 54784        # SMS_CartRom
+const OFF_CART_BIOS: usize = 54824   # SMS_CartRom
+const OFF_CART_RAM: usize = 54864    # u8 ram[2][16384]
+const OFF_CART_RAM_USED: usize = 87632
+const OFF_CART_RAM_DIRTY: usize = 87633
+const OFF_GG: usize = 87634          # u8 gg_regs[7]
+const OFF_PORT_B: usize = 87642
+const OFF_MC_EXP: usize = 87643      # memory_control bools (1 byte each)
+const OFF_MC_CART: usize = 87644
+const OFF_MC_CARD: usize = 87645
+const OFF_MC_WRAM: usize = 87646
+const OFF_MC_BIOS: usize = 87647
+const OFF_MC_IO: usize = 87648
+const OFF_SYSRAM: usize = 87649      # u8 system_ram[0x2000]
+const OFF_CONSOLE: usize = 95856     # enum (u32); 0 == SMS_Console_EXPORT
+
+# SMS_CartRom field offsets (from cart base)
+const CR_ROM: usize = 0              # const u8*
+const CR_ROM_MASK: usize = 16        # u32
+const CR_MAPPER_TYPE: usize = 20     # u32 enum
+const CR_FFFC: usize = 24            # mappers.sega
+const CR_FFFD: usize = 25
+const CR_FFFE: usize = 26
+const CR_FFFF: usize = 27
+const CR_CM_SLOT: usize = 28         # mappers.codemasters.slot[3]
+const CR_CM_RAM_MAPPED: usize = 31
+const CR_KOREAN_SLOT2: usize = 32
+const CR_MAX_BANK_MASK: usize = 33   # u8
+const CR_MAPPERS: usize = 24         # 9 bytes total (memset target)
+const CR_MAPPERS_SIZE: usize = 9
+
+const MAPPER_SEGA: u32 = 0
+const MAPPER_CODEMASTERS: u32 = 1
+const MAPPER_KOREAN: u32 = 2
+const MAPPER_NONE: u32 = 3
+const MAPPER_DAHJEE_A: u32 = 4
+const MAPPER_DAHJEE_B: u32 = 5
+const MAPPER_THE_CASTLE: u32 = 6
+const MAPPER_OTHELLO: u32 = 7
+
+const SCHEDULER_ID_GG_NMI: u32 = 4
+
+# unused-bank sinks: reads of unmapped space see zeros; writes are discarded here.
+struct Bank layout(c):
+    b: mutable u8[1024]
+
+global g_read_unused: mutable Bank = zeroed
+global g_write_unused: mutable Bank = zeroed
+
+@callconv(c)
+extern SMS_is_system_type_gg(sms: mutable void&?) -> bool
+@callconv(c)
+extern SMS_is_system_type_sg(sms: mutable void&?) -> bool
+@callconv(c)
+extern SMS_has_bios(sms: mutable void&?) -> bool
+@callconv(c)
+extern z80_nmi(sms: mutable void&?) -> void
+@callconv(c)
+extern joypad_poll(sms: mutable void&?, port: i32) -> void
+@callconv(c)
+extern joypad_read(sms: mutable void&?, port: i32) -> u8
+@callconv(c)
+extern vdp_io_read_vcounter(sms: mutable void&?) -> u8
+@callconv(c)
+extern vdp_io_read_hcounter(sms: mutable void&?) -> u8
+@callconv(c)
+extern vdp_io_data_read(sms: mutable void&?) -> u8
+@callconv(c)
+extern vdp_io_status_read(sms: mutable void&?) -> u8
+@callconv(c)
+extern vdp_io_data_write(sms: mutable void&?, value: u8) -> void
+@callconv(c)
+extern vdp_io_control_write(sms: mutable void&?, value: u8) -> void
+@callconv(c)
+extern psg_write_io(psg: mutable void&?, value: u32, time: u32) -> void
+@callconv(c)
+extern psg_gg_write_io(psg: mutable void&?, value: u32, time: u32) -> void
+@callconv(c)
+extern scheduler_add(s: mutable void&?, id: u32, event_time: i32, cb: void&?, user: mutable void&?) -> void
+
+# ---- raw-memory helpers ----
+
+def rd8(p: usize) -> u8:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex, Unsafe.StaleRef:
+        r: mutable u8& = p.cast[mutable u8&]
+        return r[0.usize()]
+
+def wr8(p: usize, v: u8) -> void:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex, Unsafe.StaleRef:
+        r: mutable u8& = p.cast[mutable u8&]
+        r[0.usize()] <- v
+    return
+
+def rdw(p: usize) -> usize:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex, Unsafe.StaleRef:
+        r: mutable usize& = p.cast[mutable usize&]
+        return r[0.usize()]
+
+def wrw(p: usize, v: usize) -> void:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex, Unsafe.StaleRef:
+        r: mutable usize& = p.cast[mutable usize&]
+        r[0.usize()] <- v
+    return
+
+def rd32(p: usize) -> u32:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex, Unsafe.StaleRef:
+        r: mutable u32& = p.cast[mutable u32&]
+        return r[0.usize()]
+
+def base_of(sms: mutable void&?) -> usize:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex, Unsafe.StaleRef:
+        return sms.cast[usize]
+
+def read_unused_addr() -> usize:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex, Unsafe.StaleRef:
+        return (&g_read_unused).cast[usize]
+
+def write_unused_addr() -> usize:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex, Unsafe.StaleRef:
+        return (&g_write_unused).cast[usize]
+
+def set_rmap(base: usize, index: usize, p: usize) -> void:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex, Unsafe.StaleRef:
+        wrw(base + OFF_RMAP + 8.usize() * index, p)
+        return
+
+def set_wmap(base: usize, index: usize, p: usize) -> void:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex, Unsafe.StaleRef:
+        wrw(base + OFF_WMAP + 8.usize() * index, p)
+        return
+
+# ---- sega mapper control bits ----
+
+def fffc_of(cart: usize) -> u8:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex, Unsafe.StaleRef:
+        return rd8(cart + CR_FFFC)
+
+def sega_ram_enable_80000(cart: usize) -> bool:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex, Unsafe.StaleRef:
+        return (fffc_of(cart) & 8.u8()) != 0.u8()
+
+def sega_ram_bank_select(cart: usize) -> bool:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex, Unsafe.StaleRef:
+        return (fffc_of(cart) & 4.u8()) != 0.u8()
+
+def in_bios_mode(sms: mutable void&?) -> bool:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex, Unsafe.StaleRef:
+        base: usize = base_of(sms)
+        if not SMS_has_bios(sms):
+            return false
+        if rd8(base + OFF_MC_BIOS) != 0.u8():
+            return false
+        return not SMS_is_system_type_sg(sms)
+
+def rom_page_max(cart: usize, index: usize) -> usize:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex, Unsafe.StaleRef:
+        mask: usize = rd32(cart + CR_ROM_MASK).usize()
+        return 1024.usize() * (index % mask)
+
+def map_rom_page(base: usize, cart: usize, index: usize, addr: usize) -> void:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex, Unsafe.StaleRef:
+        rom: usize = rdw(cart + CR_ROM)
+        mask: usize = rd32(cart + CR_ROM_MASK).usize()
+        if rom != 0.usize() and index < mask:
+            set_rmap(base, index, rom + addr)
+        else:
+            set_rmap(base, index, read_unused_addr())
+        return
+
+def sega_mapper_update_slot0(base: usize, cart: usize) -> void:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex, Unsafe.StaleRef:
+        offset: usize = 16384.usize() * rd8(cart + CR_FFFD).usize()
+        map_rom_page(base, cart, 0.usize(), 0.usize())
+        i: mutable usize = 1
+        while i < 16.usize():
+            map_rom_page(base, cart, i, offset + rom_page_max(cart, i))
+            i <- i + 1.usize()
+        return
+
+def sega_mapper_update_slot1(base: usize, cart: usize) -> void:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex, Unsafe.StaleRef:
+        offset: usize = 16384.usize() * rd8(cart + CR_FFFE).usize()
+        i: mutable usize = 0
+        while i < 16.usize():
+            map_rom_page(base, cart, i + 16.usize(), offset + rom_page_max(cart, i))
+            i <- i + 1.usize()
+        return
+
+def sega_mapper_update_slot2(base: usize, cart: usize) -> void:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex, Unsafe.StaleRef:
+        offset: usize = 16384.usize() * rd8(cart + CR_FFFF).usize()
+        i: mutable usize = 0
+        while i < 16.usize():
+            map_rom_page(base, cart, i + 32.usize(), offset + rom_page_max(cart, i))
+            set_wmap(base, i + 32.usize(), write_unused_addr())
+            i <- i + 1.usize()
+        return
+
+def sega_mapper_update_ram0(base: usize, cart: usize) -> void:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex, Unsafe.StaleRef:
+        wr8(base + OFF_CART_RAM_USED, 1.u8())
+        wr8(base + OFF_CART_RAM_DIRTY, 1.u8())
+        sel: mutable usize = 0
+        if sega_ram_bank_select(cart):
+            sel <- 1.usize()
+        ram: usize = base + OFF_CART_RAM + sel * 16384.usize()
+        i: mutable usize = 0
+        while i < 16.usize():
+            set_rmap(base, i + 32.usize(), ram + 1024.usize() * i)
+            set_wmap(base, i + 32.usize(), ram + 1024.usize() * i)
+            i <- i + 1.usize()
+        return
+
+def setup_mapper_unused_ram(base: usize) -> void:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex, Unsafe.StaleRef:
+        i: mutable usize = 0
+        while i < 64.usize():
+            set_rmap(base, i, read_unused_addr())
+            set_wmap(base, i, write_unused_addr())
+            i <- i + 1.usize()
+        return
+
+def setup_mapper_none(sms: mutable void&?, base: usize, cart: usize) -> void:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex, Unsafe.StaleRef:
+        i: mutable usize = 0
+        while i < 48.usize():
+            map_rom_page(base, cart, i, rom_page_max(cart, i))
+            i <- i + 1.usize()
+        ram_mask: mutable usize = 7
+        if SMS_is_system_type_sg(sms):
+            ram_mask <- 0.usize()
+        i <- 0.usize()
+        while i < 16.usize():
+            p: usize = base + OFF_SYSRAM + 1024.usize() * (i & ram_mask)
+            set_rmap(base, 48.usize() + i, p)
+            set_wmap(base, 48.usize() + i, p)
+            i <- i + 1.usize()
+        return
+
+def map_system_ram_norm(base: usize) -> void:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex, Unsafe.StaleRef:
+        i: mutable usize = 0
+        while i < 16.usize():
+            p: usize = base + OFF_SYSRAM + 1024.usize() * (i & 7.usize())
+            set_rmap(base, 48.usize() + i, p)
+            set_wmap(base, 48.usize() + i, p)
+            i <- i + 1.usize()
+        return
+
+def init_mapper_sega(cart: usize) -> void:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex, Unsafe.StaleRef:
+        wr8(cart + CR_FFFC, 0.u8())
+        wr8(cart + CR_FFFD, 0.u8())
+        wr8(cart + CR_FFFE, 1.u8())
+        wr8(cart + CR_FFFF, 2.u8())
+        return
+
+def setup_mapper_sega(base: usize, cart: usize) -> void:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex, Unsafe.StaleRef:
+        map_system_ram_norm(base)
+        sega_mapper_update_slot0(base, cart)
+        sega_mapper_update_slot1(base, cart)
+        sega_mapper_update_slot2(base, cart)
+        return
+
+def codemaster_mapper_update_slot(base: usize, cart: usize, slot: usize, value: u8) -> void:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex, Unsafe.StaleRef:
+        banked: u8 = value % rd8(cart + CR_MAX_BANK_MASK)
+        wr8(cart + CR_CM_SLOT + slot, banked)
+        offset: usize = 16384.usize() * banked.usize()
+        i: mutable usize = 0
+        while i < 16.usize():
+            map_rom_page(base, cart, i + 16.usize() * slot, offset + rom_page_max(cart, i))
+            i <- i + 1.usize()
+        return
+
+def codemaster_mapper_update_slot0(base: usize, cart: usize, value: u8) -> void:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex, Unsafe.StaleRef:
+        codemaster_mapper_update_slot(base, cart, 0.usize(), value)
+        return
+
+def codemaster_mapper_update_slot1(base: usize, cart: usize, value: u8) -> void:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex, Unsafe.StaleRef:
+        if (value & 128.u8()) != 0.u8():
+            i: mutable usize = 0
+            while i < 8.usize():
+                p: usize = base + OFF_CART_RAM + 1024.usize() * i
+                set_rmap(base, i + 40.usize(), p)
+                set_wmap(base, i + 40.usize(), p)
+                i <- i + 1.usize()
+            wr8(cart + CR_CM_RAM_MAPPED, 1.u8())
+            return
+        elif rd8(cart + CR_CM_RAM_MAPPED) != 0.u8():
+            wr8(cart + CR_CM_RAM_MAPPED, 0.u8())
+            i: mutable usize = 0
+            while i < 8.usize():
+                set_wmap(base, i + 40.usize(), write_unused_addr())
+                i <- i + 1.usize()
+            codemaster_mapper_update_slot(base, cart, 2.usize(), rd8(cart + CR_CM_SLOT + 2.usize()))
+        codemaster_mapper_update_slot(base, cart, 1.usize(), value)
+        return
+
+def codemaster_mapper_update_slot2(base: usize, cart: usize, value: u8) -> void:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex, Unsafe.StaleRef:
+        if rd8(cart + CR_CM_RAM_MAPPED) != 0.u8():
+            banked: u8 = value % rd8(cart + CR_MAX_BANK_MASK)
+            wr8(cart + CR_CM_SLOT + 2.usize(), banked)
+            offset: usize = 16384.usize() * banked.usize()
+            i: mutable usize = 0
+            while i < 8.usize():
+                map_rom_page(base, cart, i + 32.usize(), offset + 1024.usize() * i)
+                i <- i + 1.usize()
+        else:
+            codemaster_mapper_update_slot(base, cart, 2.usize(), value)
+        return
+
+def init_mapper_codemaster(cart: usize) -> void:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex, Unsafe.StaleRef:
+        wr8(cart + CR_CM_SLOT, 0.u8())
+        wr8(cart + CR_CM_SLOT + 1.usize(), 1.u8())
+        wr8(cart + CR_CM_SLOT + 2.usize(), 2.u8())
+        wr8(cart + CR_CM_RAM_MAPPED, 0.u8())
+        return
+
+def setup_mapper_codemaster(base: usize, cart: usize) -> void:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex, Unsafe.StaleRef:
+        map_system_ram_norm(base)
+        codemaster_mapper_update_slot0(base, cart, rd8(cart + CR_CM_SLOT))
+        codemaster_mapper_update_slot1(base, cart, rd8(cart + CR_CM_SLOT + 1.usize()))
+        codemaster_mapper_update_slot2(base, cart, rd8(cart + CR_CM_SLOT + 2.usize()))
+        return
+
+def korean_mapper_update_slot2(base: usize, cart: usize, value: u8) -> void:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex, Unsafe.StaleRef:
+        banked: u8 = value % rd8(cart + CR_MAX_BANK_MASK)
+        wr8(cart + CR_KOREAN_SLOT2, banked)
+        offset: usize = 16384.usize() * banked.usize()
+        i: mutable usize = 0
+        while i < 16.usize():
+            map_rom_page(base, cart, i + 32.usize(), offset + 1024.usize() * i)
+            i <- i + 1.usize()
+        return
+
+def init_mapper_korean(cart: usize) -> void:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex, Unsafe.StaleRef:
+        wr8(cart + CR_KOREAN_SLOT2, 2.u8())
+        return
+
+def setup_mapper_korean(base: usize, cart: usize) -> void:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex, Unsafe.StaleRef:
+        i: mutable usize = 0
+        while i < 32.usize():
+            map_rom_page(base, cart, i, rom_page_max(cart, i))
+            i <- i + 1.usize()
+        map_system_ram_norm(base)
+        korean_mapper_update_slot2(base, cart, rd8(cart + CR_KOREAN_SLOT2))
+        return
+
+def setup_mapper_dahjee_a(base: usize, cart: usize) -> void:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex, Unsafe.StaleRef:
+        i: mutable usize = 0
+        while i < 48.usize():
+            map_rom_page(base, cart, i, rom_page_max(cart, i))
+            i <- i + 1.usize()
+        i <- 0.usize()
+        while i < 8.usize():
+            p: usize = base + OFF_CART_RAM + 1024.usize() * i
+            set_rmap(base, 8.usize() + i, p)
+            set_wmap(base, 8.usize() + i, p)
+            i <- i + 1.usize()
+        i <- 0.usize()
+        while i < 16.usize():
+            set_rmap(base, 48.usize() + i, base + OFF_SYSRAM)
+            set_wmap(base, 48.usize() + i, base + OFF_SYSRAM)
+            i <- i + 1.usize()
+        return
+
+def setup_mapper_dahjee_b(base: usize, cart: usize) -> void:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex, Unsafe.StaleRef:
+        i: mutable usize = 0
+        while i < 48.usize():
+            map_rom_page(base, cart, i, rom_page_max(cart, i))
+            i <- i + 1.usize()
+        i <- 0.usize()
+        while i < 16.usize():
+            p: usize = base + OFF_CART_RAM + 1024.usize() * (i & 7.usize())
+            set_rmap(base, 48.usize() + i, p)
+            set_wmap(base, 48.usize() + i, p)
+            i <- i + 1.usize()
+        return
+
+def setup_mapper_castle(base: usize, cart: usize) -> void:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex, Unsafe.StaleRef:
+        i: mutable usize = 0
+        while i < 32.usize():
+            map_rom_page(base, cart, i, rom_page_max(cart, i))
+            i <- i + 1.usize()
+        i <- 0.usize()
+        while i < 16.usize():
+            p: usize = base + OFF_CART_RAM + 1024.usize() * (i & 7.usize())
+            set_rmap(base, 32.usize() + i, p)
+            set_wmap(base, 32.usize() + i, p)
+            i <- i + 1.usize()
+        i <- 0.usize()
+        while i < 16.usize():
+            set_rmap(base, 48.usize() + i, base + OFF_SYSRAM)
+            set_wmap(base, 48.usize() + i, base + OFF_SYSRAM)
+            i <- i + 1.usize()
+        return
+
+def setup_mapper_othello(base: usize, cart: usize) -> void:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex, Unsafe.StaleRef:
+        i: mutable usize = 0
+        while i < 32.usize():
+            map_rom_page(base, cart, i, rom_page_max(cart, i))
+            i <- i + 1.usize()
+        i <- 0.usize()
+        while i < 32.usize():
+            p: usize = base + OFF_CART_RAM + 1024.usize() * (i & 1.usize())
+            set_rmap(base, 32.usize() + i, p)
+            set_wmap(base, 32.usize() + i, p)
+            i <- i + 1.usize()
+        return
+
+# ---- mapper writes ----
+
+def sega_mapper_fffx_write(base: usize, cart: usize, addr: u16, value: u8) -> void:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex, Unsafe.StaleRef:
+        if addr == 65532.u16():          # 0xFFFC
+            wr8(cart + CR_FFFC, value)
+            if sega_ram_enable_80000(cart):
+                sega_mapper_update_ram0(base, cart)
+            else:
+                sega_mapper_update_slot2(base, cart)
+        elif addr == 65533.u16():        # 0xFFFD
+            wr8(cart + CR_FFFD, value % rd8(cart + CR_MAX_BANK_MASK))
+            sega_mapper_update_slot0(base, cart)
+        elif addr == 65534.u16():        # 0xFFFE
+            wr8(cart + CR_FFFE, value % rd8(cart + CR_MAX_BANK_MASK))
+            sega_mapper_update_slot1(base, cart)
+        elif addr == 65535.u16():        # 0xFFFF
+            wr8(cart + CR_FFFF, value % rd8(cart + CR_MAX_BANK_MASK))
+            if not sega_ram_enable_80000(cart):
+                sega_mapper_update_slot2(base, cart)
+        return
+
+def mapper_write(base: usize, addr: u16, value: u8) -> void:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex, Unsafe.StaleRef:
+        cart: usize = rdw(base + OFF_CART_SEL)
+        mt: u32 = rd32(cart + CR_MAPPER_TYPE)
+        if mt == MAPPER_SEGA:
+            if addr >= 65532.u16():
+                sega_mapper_fffx_write(base, cart, addr, value)
+        elif mt == MAPPER_CODEMASTERS:
+            if addr <= 16383.u16():
+                codemaster_mapper_update_slot0(base, cart, value)
+            elif addr >= 16384.u16() and addr <= 32767.u16():
+                codemaster_mapper_update_slot1(base, cart, value)
+            elif addr >= 32768.u16() and addr <= 49151.u16():
+                if rd8(cart + CR_CM_RAM_MAPPED) == 0.u8() or addr <= 40959.u16():
+                    codemaster_mapper_update_slot2(base, cart, value)
+        elif mt == MAPPER_KOREAN:
+            if addr == 40960.u16():      # 0xA000
+                korean_mapper_update_slot2(base, cart, value)
+        return
+
+# ---- mapper entry points ----
+
+def mapper_update_internal(sms: mutable void&?, base: usize, cart: usize) -> void:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex, Unsafe.StaleRef:
+        setup_mapper_unused_ram(base)
+        mt: u32 = rd32(cart + CR_MAPPER_TYPE)
+        if mt == MAPPER_SEGA:
+            setup_mapper_sega(base, cart)
+        elif mt == MAPPER_CODEMASTERS:
+            setup_mapper_codemaster(base, cart)
+        elif mt == MAPPER_KOREAN:
+            setup_mapper_korean(base, cart)
+        elif mt == MAPPER_NONE:
+            setup_mapper_none(sms, base, cart)
+        elif mt == MAPPER_DAHJEE_A:
+            setup_mapper_dahjee_a(base, cart)
+        elif mt == MAPPER_DAHJEE_B:
+            setup_mapper_dahjee_b(base, cart)
+        elif mt == MAPPER_THE_CASTLE:
+            setup_mapper_castle(base, cart)
+        elif mt == MAPPER_OTHELLO:
+            setup_mapper_othello(base, cart)
+        return
+
+def mapper_update_impl(sms: mutable void&?) -> void:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex, Unsafe.StaleRef:
+        base: usize = base_of(sms)
+        if in_bios_mode(sms):
+            wrw(base + OFF_CART_SEL, base + OFF_CART_BIOS)
+        else:
+            wrw(base + OFF_CART_SEL, base + OFF_CART)
+        mapper_update_internal(sms, base, rdw(base + OFF_CART_SEL))
+        return
+
+def mapper_init_internal_impl(sms: mutable void&?, cartp: mutable void&?) -> void:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex, Unsafe.StaleRef:
+        cart: usize = cartp.cast[usize]
+        i: mutable usize = 0
+        while i < CR_MAPPERS_SIZE:
+            wr8(cart + CR_MAPPERS + i, 0.u8())
+            i <- i + 1.usize()
+        mt: u32 = rd32(cart + CR_MAPPER_TYPE)
+        if mt == MAPPER_SEGA:
+            init_mapper_sega(cart)
+        elif mt == MAPPER_CODEMASTERS:
+            init_mapper_codemaster(cart)
+        elif mt == MAPPER_KOREAN:
+            init_mapper_korean(cart)
+    return
+
+def mapper_init_internal_c(sms: mutable void&?, cartp: mutable void&?) -> void:
+    can Unsafe:
+        mapper_init_internal_impl(sms, cartp)
+    return
+
+def mapper_init_impl(sms: mutable void&?) -> void:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex, Unsafe.StaleRef:
+        base: usize = base_of(sms)
+        i: mutable usize = 0
+        while i < 32768.usize():
+            wr8(base + OFF_CART_RAM + i, 0.u8())
+            i <- i + 1.usize()
+        wr8(base + OFF_CART_RAM_USED, 0.u8())
+        mapper_init_internal_impl(sms, (base + OFF_CART).cast[mutable void&?])
+        mapper_init_internal_impl(sms, (base + OFF_CART_BIOS).cast[mutable void&?])
+        mapper_update_impl(sms)
+    return
+
+def mapper_is_sram_mapped_impl(sms: mutable void&?) -> u8:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex, Unsafe.StaleRef:
+        base: usize = base_of(sms)
+        cart: usize = rdw(base + OFF_CART_SEL)
+        if cart == 0.usize():
+            return 0.u8()
+        if rd32(cart + CR_MAPPER_TYPE) != MAPPER_SEGA:
+            return 0.u8()
+        if sega_ram_enable_80000(cart):
+            return 1.u8()
+        return 0.u8()
+
+# ---- bus reads/writes ----
+
+def read8_impl(sms: mutable void&?, addr: u16) -> u8:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex, Unsafe.StaleRef:
+        base: usize = base_of(sms)
+        bank: usize = rdw(base + OFF_RMAP + 8.usize() * (addr >> 10.u16()).usize())
+        return rd8(bank + (addr & 1023.u16()).usize())
+
+def write8_impl(sms: mutable void&?, addr: u16, value: u8) -> void:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex, Unsafe.StaleRef:
+        base: usize = base_of(sms)
+        mapper_write(base, addr, value)
+        bank: usize = rdw(base + OFF_WMAP + 8.usize() * (addr >> 10.u16()).usize())
+        wr8(bank + (addr & 1023.u16()).usize(), value)
+        return
+
+def read16_impl(sms: mutable void&?, addr: u16) -> u16:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex, Unsafe.StaleRef:
+        base: usize = base_of(sms)
+        bank: usize = rdw(base + OFF_RMAP + 8.usize() * (addr >> 10.u16()).usize())
+        p: usize = bank + (addr & 1023.u16()).usize()
+        lo: u16 = rd8(p).u16()
+        hi: u16 = rd8(p + 1.usize()).u16()
+        return lo | (hi << 8.u16())
+
+def write16_impl(sms: mutable void&?, addr: u16, value: u16) -> void:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex, Unsafe.StaleRef:
+        base: usize = base_of(sms)
+        mapper_write(base, addr, (value & 255.u16()).u8())
+        mapper_write(base, (addr + 1.u16()), (value >> 8.u16()).u8())
+        bank: usize = rdw(base + OFF_WMAP + 8.usize() * (addr >> 10.u16()).usize())
+        p: usize = bank + (addr & 1023.u16()).usize()
+        wr8(p, (value & 255.u16()).u8())
+        wr8(p + 1.usize(), (value >> 8.u16()).u8())
+        return
+
+# ---- IO ----
+
+def sched_ticks(base: usize) -> i32:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex, Unsafe.StaleRef:
+        r: mutable i32& = (base + OFF_SCHED).cast[mutable i32&]
+        return r[0.usize()]
+
+def gg_reg(base: usize, i: usize) -> u8:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex, Unsafe.StaleRef:
+        return rd8(base + OFF_GG + i)
+
+def set_gg_reg(base: usize, i: usize, v: u8) -> void:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex, Unsafe.StaleRef:
+        wr8(base + OFF_GG + i, v)
+        return
+
+def gg_baud_cycles(sel: u8) -> i32:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex, Unsafe.StaleRef:
+        # 3579545 / {4800,2400,1200,300} * 8 (integer division)
+        if sel == 0.u8():
+            return 5960
+        elif sel == 1.u8():
+            return 11928
+        elif sel == 2.u8():
+            return 23856
+        return 95448
+
+def io_gamegear_read(sms: mutable void&?, base: usize, addr: u8) -> u8:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex, Unsafe.StaleRef:
+        a: u8 = addr & 7.u8()
+        if a == 0.u8():
+            joypad_poll(sms, 1)
+            return gg_reg(base, 0.usize()) | 31.u8()
+        elif a == 1.u8():
+            return gg_reg(base, 1.usize())
+        elif a == 2.u8():
+            return gg_reg(base, 2.usize())
+        elif a == 3.u8():
+            return gg_reg(base, 3.usize())
+        elif a == 4.u8():
+            if (gg_reg(base, 5.usize()) & 2.u8()) != 0.u8():
+                set_gg_reg(base, 5.usize(), gg_reg(base, 5.usize()) & 253.u8())
+                return gg_reg(base, 4.usize())
+            return gg_reg(base, 4.usize())
+        elif a == 5.u8():
+            set_gg_reg(base, 5.usize(), gg_reg(base, 5.usize()) & 251.u8())
+            return gg_reg(base, 5.usize())
+        return 255.u8()
+
+def gg_on_serial_event_impl(user: mutable void&?, id: u32, late: u32) -> void:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex, Unsafe.StaleRef:
+        base: usize = base_of(user)
+        # clear write-pending (bit0), set read-pending (bit1)
+        set_gg_reg(base, 5.usize(), (gg_reg(base, 5.usize()) & 254.u8()) | 2.u8())
+        set_gg_reg(base, 4.usize(), gg_reg(base, 3.usize()))
+        if (gg_reg(base, 5.usize()) & 8.u8()) != 0.u8():
+            z80_nmi(user)
+    return
+
+def io_gamegear_write(sms: mutable void&?, base: usize, addr: u8, value: u8) -> void:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex, Unsafe.StaleRef:
+        a: u8 = addr & 7.u8()
+        if a == 1.u8():
+            set_gg_reg(base, 1.usize(), value)
+        elif a == 2.u8():
+            set_gg_reg(base, 2.usize(), value)
+        elif a == 3.u8():
+            if (gg_reg(base, 5.usize()) & 1.u8()) == 0.u8():
+                cycles: i32 = gg_baud_cycles(gg_reg(base, 5.usize()) >> 6.u8())
+                set_gg_reg(base, 3.usize(), value)
+                set_gg_reg(base, 5.usize(), gg_reg(base, 5.usize()) | 1.u8())
+                sched: mutable void&? = (base + OFF_SCHED).cast[mutable void&?]
+                scheduler_add(sched, SCHEDULER_ID_GG_NMI, cycles, gg_on_serial_event_impl.cast[void&?], sms)
+        elif a == 5.u8():
+            set_gg_reg(base, 5.usize(), (gg_reg(base, 5.usize()) & 7.u8()) | (value & 248.u8()))
+        elif a == 6.u8():
+            psg: mutable void&? = rdw(base + OFF_PSG).cast[mutable void&?]
+            psg_gg_write_io(psg, value.u32(), sched_ticks(base).u32())
+    return
+
+def io_memory_control_write(sms: mutable void&?, base: usize, value: u8) -> void:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex, Unsafe.StaleRef:
+        old_bios: u8 = rd8(base + OFF_MC_BIOS)
+        wr8(base + OFF_MC_EXP, (value >> 7.u8()) & 1.u8())
+        wr8(base + OFF_MC_CART, (value >> 6.u8()) & 1.u8())
+        wr8(base + OFF_MC_CARD, (value >> 5.u8()) & 1.u8())
+        wr8(base + OFF_MC_WRAM, (value >> 4.u8()) & 1.u8())
+        wr8(base + OFF_MC_BIOS, (value >> 3.u8()) & 1.u8())
+        wr8(base + OFF_MC_IO, (value >> 2.u8()) & 1.u8())
+        if SMS_has_bios(sms) and old_bios != rd8(base + OFF_MC_BIOS):
+            mapper_update_impl(sms)
+        return
+
+def io_control_write(base: usize, value: u8) -> void:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex, Unsafe.StaleRef:
+        if rd32(base + OFF_CONSOLE) == 0.u32():   # SMS_Console_EXPORT
+            b: mutable u8 = rd8(base + OFF_PORT_B)
+            b <- b & 63.u8()                       # clear bits 6 and 7
+            b <- b | (((value >> 5.u8()) & 1.u8()) << 6.u8())
+            b <- b | (((value >> 7.u8()) & 1.u8()) << 7.u8())
+            wr8(base + OFF_PORT_B, b)
+        return
+
+def read_io_impl(sms: mutable void&?, addr: u8) -> u8:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex, Unsafe.StaleRef:
+        base: usize = base_of(sms)
+        if addr <= 5.u8():
+            if SMS_is_system_type_gg(sms):
+                return io_gamegear_read(sms, base, addr)
+            return 255.u8()
+        elif addr <= 63.u8():
+            return 255.u8()
+        elif addr <= 127.u8():
+            if (addr & 1.u8()) == 0.u8():
+                return vdp_io_read_vcounter(sms)
+            return vdp_io_read_hcounter(sms)
+        elif addr <= 191.u8():
+            if (addr & 1.u8()) == 0.u8():
+                return vdp_io_data_read(sms)
+            return vdp_io_status_read(sms)
+        return joypad_read(sms, (addr & 1.u8()).i32())
+
+def write_io_impl(sms: mutable void&?, addr: u8, value: u8) -> void:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex, Unsafe.StaleRef:
+        base: usize = base_of(sms)
+        if addr <= 6.u8():
+            if SMS_is_system_type_gg(sms):
+                io_gamegear_write(sms, base, addr, value)
+            elif (addr & 1.u8()) != 0.u8():
+                io_control_write(base, value)
+            else:
+                io_memory_control_write(sms, base, value)
+        elif addr <= 63.u8():
+            if (addr & 1.u8()) != 0.u8():
+                io_control_write(base, value)
+            else:
+                io_memory_control_write(sms, base, value)
+        elif addr <= 127.u8():
+            psg: mutable void&? = rdw(base + OFF_PSG).cast[mutable void&?]
+            psg_write_io(psg, value.u32(), sched_ticks(base).u32())
+        elif addr <= 191.u8():
+            if (addr & 1.u8()) == 0.u8():
+                vdp_io_data_write(sms, value)
+            else:
+                vdp_io_control_write(sms, value)
+    return
+
+export fn SMS_read8(sms: mutable void&?, addr: u16) -> u8 = read8_impl
+export fn SMS_write8(sms: mutable void&?, addr: u16, value: u8) -> void = write8_impl
+export fn SMS_read16(sms: mutable void&?, addr: u16) -> u16 = read16_impl
+export fn SMS_write16(sms: mutable void&?, addr: u16, value: u16) -> void = write16_impl
+export fn SMS_read_io(sms: mutable void&?, addr: u8) -> u8 = read_io_impl
+export fn SMS_write_io(sms: mutable void&?, addr: u8, value: u8) -> void = write_io_impl
+export fn mapper_init(sms: mutable void&?) -> void = mapper_init_impl
+export fn mapper_update(sms: mutable void&?) -> void = mapper_update_impl
+export fn mapper_is_sram_mapped(sms: mutable void&?) -> u8 = mapper_is_sram_mapped_impl
+export fn mapper_init_internal(sms: mutable void&?, cartp: mutable void&?) -> void = mapper_init_internal_c
+export fn gg_on_serial_event(user: mutable void&?, id: u32, late: u32) -> void = gg_on_serial_event_impl

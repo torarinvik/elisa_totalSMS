@@ -1,0 +1,426 @@
+# Elisa port of src/sn76489/sn76489.c — module #2 of the TotalSMS port (PSG).
+# The Sn76489 struct is OPAQUE to the rest of the emulator (only these psg_*
+# functions touch it; savestate is 0%-covered), so the layout only needs to be
+# self-consistent. The blip_wrap resampler is external C++ (linked separately);
+# its pointer is held as usize and passed to the blip_wrap_* externs.
+
+const PSG_CLOCK_DIVIDER: u32 = 16
+const CH_NOISE: u32 = 3
+
+struct Sn76489Channel layout(c):
+    timestamp: mutable u32
+    clock: mutable u32
+    amp: mutable i32[2]
+    frequency_timer: mutable i32
+    volume: mutable u8
+    polarity: mutable u8
+    enabled: mutable u8[2]
+
+struct Sn76489Tone layout(c):
+    tone: mutable u16
+
+struct Sn76489Noise layout(c):
+    lfsr: mutable u16
+    mode: mutable u8
+    shift_rate: mutable u8
+    flip_flop: mutable u8
+    pad: mutable u8
+
+struct Sn76489 layout(c):
+    channels: mutable Sn76489Channel[4]
+    tone: mutable Sn76489Tone[3]
+    noise: mutable Sn76489Noise
+    latched_channel: mutable u8
+    latched_type: mutable u8
+    pad: mutable u8[2]
+    blip: mutable usize
+    channel_volume: mutable f32[4]
+    lfsr_tapped_bit: mutable u32
+    lfsr_feed_bit: mutable u32
+
+@callconv(c)
+extern calloc(n: usize, size: usize) -> mutable void&?
+@callconv(c)
+extern free(p: mutable void&?) -> void
+
+@callconv(c)
+extern blip_wrap_new(sample_rate: f64) -> mutable void&?
+@callconv(c)
+extern blip_wrap_set_rates(b: mutable void&?, clock_rate: f64, sample_rate: f64) -> i32
+@callconv(c)
+extern blip_wrap_clear(b: mutable void&?) -> void
+@callconv(c)
+extern blip_wrap_add_delta(b: mutable void&?, clock_time: u32, delta: i32, lr: i32) -> void
+@callconv(c)
+extern blip_wrap_add_delta_fast(b: mutable void&?, clock_time: u32, delta: i32, lr: i32) -> void
+@callconv(c)
+extern blip_wrap_clocks_needed(b: mutable void&?, sample_count: i32) -> i32
+@callconv(c)
+extern blip_wrap_end_frame(b: mutable void&?, clock_duration: u32) -> void
+@callconv(c)
+extern blip_wrap_samples_avail(b: mutable void&?) -> i32
+@callconv(c)
+extern blip_wrap_read_samples(b: mutable void&?, out: mutable void&?, count: i32) -> i32
+@callconv(c)
+extern blip_wrap_delete(b: mutable void&?) -> void
+@callconv(c)
+extern blip_apply_volume_to_sample(b: mutable void&?, sample: i32, volume: f32) -> i32
+@callconv(c)
+extern blip_wrap_set_volume(b: mutable void&?, volume: f32) -> void
+@callconv(c)
+extern blip_wrap_set_bass(b: mutable void&?, frequency: i32) -> void
+@callconv(c)
+extern blip_wrap_set_treble(b: mutable void&?, treble_db: f64) -> void
+@callconv(c)
+extern blip_wrap_state_size(b: mutable void&?) -> u32
+@callconv(c)
+extern blip_wrap_save_state(b: mutable void&?, buf: mutable void&?, size: u32) -> i32
+@callconv(c)
+extern blip_wrap_load_state(b: mutable void&?, buf: mutable void&?, size: u32) -> i32
+@callconv(c)
+extern memcpy(dst: mutable void&?, src: mutable void&?, n: usize) -> mutable void&?
+
+def b2u8(c: bool) -> u8:
+    if c:
+        return 1.u8()
+    return 0.u8()
+
+# volume attenuation table (index 0..15)
+def volume_table(i: u8) -> i32:
+    if i == 0.u8(): return 16383
+    if i == 1.u8(): return 13014
+    if i == 2.u8(): return 10337
+    if i == 3.u8(): return 8211
+    if i == 4.u8(): return 6522
+    if i == 5.u8(): return 5181
+    if i == 6.u8(): return 4115
+    if i == 7.u8(): return 3284
+    if i == 8.u8(): return 2596
+    if i == 9.u8(): return 2062
+    if i == 10.u8(): return 1638
+    if i == 11.u8(): return 1301
+    if i == 12.u8(): return 1033
+    if i == 13.u8(): return 821
+    if i == 14.u8(): return 652
+    return 0
+
+def blip_of(s: mutable Sn76489&) -> mutable void&?:
+    can Unsafe.PointerCast:
+        return s.blip.cast[mutable void&?]
+
+def parity_bit(value: u32) -> u32:
+    v: mutable u32 = value
+    v <- v ^ (v >> 8.u32())
+    v <- v ^ (v >> 4.u32())
+    v <- v ^ (v >> 2.u32())
+    v <- v ^ (v >> 1.u32())
+    # match reference `!__builtin_parity`: 1 when EVEN parity
+    return (v & 1.u32()) ^ 1.u32()
+
+def add_delta_one(s: mutable Sn76489&, num: u32, fast: bool, clock_time: u32, sample: i32, lr: u32) -> void:
+    can Unsafe.UncheckedIndex, Unsafe.PointerCast:
+        cur: i32 = s.channels[num.usize()].amp[lr.usize()]
+        delta: i32 = sample - cur
+        if delta != 0:
+            if fast:
+                blip_wrap_add_delta_fast(blip_of(s), clock_time, delta, lr.i32())
+            else:
+                blip_wrap_add_delta(blip_of(s), clock_time, delta, lr.i32())
+            s.channels[num.usize()].amp[lr.usize()] <- cur + delta
+    return
+
+def add_delta2(s: mutable Sn76489&, num: u32, fast: bool, clock_time: u32, left: i32, right: i32) -> void:
+    add_delta_one(s, num, fast, clock_time, left, 0.u32())
+    add_delta_one(s, num, fast, clock_time, right, 1.u32())
+    return
+
+def channel_get_freq(s: mutable Sn76489&, num: u32) -> u32:
+    can Unsafe.UncheckedIndex:
+        if num == CH_NOISE:
+            if s.noise.shift_rate == 3.u8():
+                return s.tone[2.usize()].tone.u32() * PSG_CLOCK_DIVIDER
+            return (16.u32() << s.noise.shift_rate.u32()) * PSG_CLOCK_DIVIDER
+        return s.tone[num.usize()].tone.u32() * PSG_CLOCK_DIVIDER
+
+def channel_sync(s: mutable Sn76489&, num: u32, time: u32) -> void:
+    can Unsafe.UncheckedIndex, Unsafe.PointerCast:
+        base_clock: u32 = s.channels[num.usize()].clock
+        from: mutable u32 = base_clock + s.channels[num.usize()].frequency_timer.u32()
+        new_timestamp: u32 = time
+        until: i32 = new_timestamp.i32() - s.channels[num.usize()].timestamp.i32()
+        s.channels[num.usize()].clock <- s.channels[num.usize()].clock + until.u32()
+        s.channels[num.usize()].timestamp <- new_timestamp
+        if until <= 0:
+            return
+        if s.channels[num.usize()].frequency_timer > until:
+            from <- base_clock + until.u32()
+        freq: u32 = channel_get_freq(s, num)
+        if freq == 0.u32():
+            return
+        volume_div: mutable i32 = 1
+        if num != CH_NOISE:
+            volume_div <- 2
+        volume: i32 = volume_table(s.channels[num.usize()].volume) / volume_div
+        sample: i32 = blip_apply_volume_to_sample(blip_of(s), volume, s.channel_volume[num.usize()])
+        sample_left: i32 = sample * s.channels[num.usize()].enabled[0.usize()].i32()
+        sample_right: i32 = sample * s.channels[num.usize()].enabled[1.usize()].i32()
+        if freq == PSG_CLOCK_DIVIDER:
+            add_delta2(s, num, true, from, sample_left, sample_right)
+            return
+        left: mutable i32 = 0 - sample_left
+        right: mutable i32 = 0 - sample_right
+        if s.channels[num.usize()].polarity != 0.u8():
+            left <- sample_left
+            right <- sample_right
+        add_delta2(s, num, false, from, left, right)
+        s.channels[num.usize()].frequency_timer <- s.channels[num.usize()].frequency_timer - until
+        while s.channels[num.usize()].frequency_timer <= 0:
+            old_polarity: u8 = s.channels[num.usize()].polarity
+            if num == CH_NOISE:
+                s.noise.flip_flop <- s.noise.flip_flop ^ 1.u8()
+                if s.noise.flip_flop != 0.u8():
+                    feed: mutable u32 = 0.u32()
+                    if s.noise.mode == 1.u8():
+                        feed <- parity_bit(s.noise.lfsr.u32() & s.lfsr_tapped_bit)
+                    else:
+                        feed <- s.noise.lfsr.u32() & 1.u32()
+                    s.noise.lfsr <- ((s.noise.lfsr.u32() >> 1.u32()) | (feed << s.lfsr_feed_bit)).u16()
+                    s.channels[num.usize()].polarity <- (s.noise.lfsr.u32() & 1.u32()).u8()
+            else:
+                s.channels[num.usize()].polarity <- s.channels[num.usize()].polarity ^ 1.u8()
+            if s.channels[num.usize()].polarity != old_polarity and (left != 0 or right != 0):
+                left <- 0 - left
+                right <- 0 - right
+                add_delta2(s, num, false, from, left, right)
+            s.channels[num.usize()].frequency_timer <- s.channels[num.usize()].frequency_timer + freq.i32()
+            from <- from + freq
+    return
+
+def channel_sync_all(s: mutable Sn76489&, time: u32) -> void:
+    channel_sync(s, 0.u32(), time)
+    channel_sync(s, 1.u32(), time)
+    channel_sync(s, 2.u32(), time)
+    channel_sync(s, CH_NOISE, time)
+    return
+
+def noise_reset(s: mutable Sn76489&, data: u32) -> void:
+    s.noise.lfsr <- (1.u32() << s.lfsr_feed_bit).u16()
+    s.noise.flip_flop <- 1.u8()
+    s.noise.shift_rate <- (data & 3.u32()).u8()
+    s.noise.mode <- ((data >> 2.u32()) & 1.u32()).u8()
+    return
+
+def latch_write(s: mutable Sn76489&, value: u32, time: u32) -> void:
+    can Unsafe.UncheckedIndex, Unsafe.PointerCast:
+        data: u32 = value & 15.u32()
+        s.latched_channel <- ((value >> 5.u32()) & 3.u32()).u8()
+        s.latched_type <- ((value >> 4.u32()) & 1.u32()).u8()
+        channel_sync(s, s.latched_channel.u32(), time)
+        if s.latched_type == 1.u8():
+            s.channels[s.latched_channel.u32().usize()].volume <- (data & 15.u32()).u8()
+        else:
+            if s.latched_channel.u32() == CH_NOISE:
+                noise_reset(s, data)
+            else:
+                t: u16 = s.tone[s.latched_channel.u32().usize()].tone
+                s.tone[s.latched_channel.u32().usize()].tone <- ((t.u32() & 1008.u32()) | data).u16()
+    return
+
+def data_write(s: mutable Sn76489&, value: u32, time: u32) -> void:
+    can Unsafe.UncheckedIndex, Unsafe.PointerCast:
+        data: u32 = value & 63.u32()
+        channel_sync(s, s.latched_channel.u32(), time)
+        if s.latched_type == 1.u8():
+            s.channels[s.latched_channel.u32().usize()].volume <- (data & 15.u32()).u8()
+        else:
+            if s.latched_channel.u32() == CH_NOISE:
+                noise_reset(s, data)
+            else:
+                t: u16 = s.tone[s.latched_channel.u32().usize()].tone
+                s.tone[s.latched_channel.u32().usize()].tone <- ((t.u32() & 15.u32()) | (data << 4.u32())).u16()
+    return
+
+# ---------- exported API ----------
+def init_impl(clock_rate: f64, sample_rate: f64) -> mutable Sn76489&?:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex, Unsafe.StaleRef:
+        raw: mutable void&? = calloc(1.usize(), size_of[Sn76489])
+        s: mutable Sn76489& = raw.cast[usize].cast[mutable Sn76489&]
+        i: mutable u32 = 0.u32()
+        while i < 4.u32():
+            s.channel_volume[i.usize()] <- 1.0.f32()
+            i <- i + 1.u32()
+        b: mutable void&? = blip_wrap_new(sample_rate)
+        s.blip <- b.cast[usize]
+        _ = blip_wrap_set_rates(b, clock_rate, sample_rate)
+        blip_wrap_set_volume(b, 0.25.f32())
+        return s.cast[usize].cast[mutable Sn76489&?]
+
+def quit_impl(s: mutable Sn76489&?) -> void:
+    if s is p:
+        can Unsafe.PointerCast:
+            if p.blip != 0.usize():
+                blip_wrap_delete(blip_of(p))
+            free(p.cast[usize].cast[mutable void&?])
+    return
+
+def clear_impl(s: mutable Sn76489&) -> void:
+    can Unsafe.PointerCast:
+        blip_wrap_clear(blip_of(s))
+    return
+
+def reset_impl(s: mutable Sn76489&, lfsr_tapped_bit: u32, lfsr_feed_bit: u32) -> void:
+    can Unsafe.UncheckedIndex, Unsafe.PointerCast:
+        clear_impl(s)
+        s.lfsr_tapped_bit <- lfsr_tapped_bit
+        s.lfsr_feed_bit <- lfsr_feed_bit
+        i: mutable u32 = 0.u32()
+        while i < 4.u32():
+            s.channels[i.usize()].timestamp <- 0.u32()
+            s.channels[i.usize()].clock <- 0.u32()
+            s.channels[i.usize()].amp[0.usize()] <- 0
+            s.channels[i.usize()].amp[1.usize()] <- 0
+            s.channels[i.usize()].frequency_timer <- 0
+            s.channels[i.usize()].volume <- 15.u8()
+            s.channels[i.usize()].polarity <- 1.u8()
+            s.channels[i.usize()].enabled[0.usize()] <- 1.u8()
+            s.channels[i.usize()].enabled[1.usize()] <- 1.u8()
+            i <- i + 1.u32()
+        j: mutable u32 = 0.u32()
+        while j < 3.u32():
+            s.tone[j.usize()].tone <- 0.u16()
+            j <- j + 1.u32()
+        noise_reset(s, 0.u32())
+        s.latched_channel <- 0.u8()
+        s.latched_type <- 0.u8()
+    return
+
+def write_io_impl(s: mutable Sn76489&, value: u32, time: u32) -> void:
+    if (value & 128.u32()) != 0.u32():
+        latch_write(s, value, time)
+    else:
+        data_write(s, value, time)
+    return
+
+def gg_write_io_impl(s: mutable Sn76489&, value: u32, time: u32) -> void:
+    can Unsafe.UncheckedIndex, Unsafe.PointerCast:
+        channel_sync_all(s, time)
+        s.channels[0.usize()].enabled[0.usize()] <- b2u8((value & 16.u32()) != 0.u32())
+        s.channels[1.usize()].enabled[0.usize()] <- b2u8((value & 32.u32()) != 0.u32())
+        s.channels[2.usize()].enabled[0.usize()] <- b2u8((value & 64.u32()) != 0.u32())
+        s.channels[3.usize()].enabled[0.usize()] <- b2u8((value & 128.u32()) != 0.u32())
+        s.channels[0.usize()].enabled[1.usize()] <- b2u8((value & 1.u32()) != 0.u32())
+        s.channels[1.usize()].enabled[1.usize()] <- b2u8((value & 2.u32()) != 0.u32())
+        s.channels[2.usize()].enabled[1.usize()] <- b2u8((value & 4.u32()) != 0.u32())
+        s.channels[3.usize()].enabled[1.usize()] <- b2u8((value & 8.u32()) != 0.u32())
+    return
+
+def clampf(v: f32) -> f32:
+    r: mutable f32 = v
+    if r < 0.0.f32():
+        r <- 0.0.f32()
+    if r > 1.0.f32():
+        r <- 1.0.f32()
+    return r
+
+def set_channel_volume_impl(s: mutable Sn76489&, channel_num: u32, volume: f32) -> void:
+    can Unsafe.UncheckedIndex:
+        s.channel_volume[channel_num.usize()] <- clampf(volume)
+    return
+
+def set_master_volume_impl(s: mutable Sn76489&, volume: f32) -> void:
+    can Unsafe.PointerCast:
+        blip_wrap_set_volume(blip_of(s), clampf(volume))
+    return
+
+def set_bass_impl(s: mutable Sn76489&, frequency: i32) -> void:
+    can Unsafe.PointerCast:
+        blip_wrap_set_bass(blip_of(s), frequency)
+    return
+
+def set_treble_impl(s: mutable Sn76489&, treble_db: f64) -> void:
+    can Unsafe.PointerCast:
+        blip_wrap_set_treble(blip_of(s), treble_db)
+    return
+
+def update_timestamp_impl(s: mutable Sn76489&, time: i32) -> void:
+    can Unsafe.UncheckedIndex:
+        i: mutable u32 = 0.u32()
+        while i < 4.u32():
+            s.channels[i.usize()].timestamp <- s.channels[i.usize()].timestamp + time.u32()
+            i <- i + 1.u32()
+    return
+
+def clocks_needed_impl(s: mutable Sn76489&, sample_count: i32) -> i32:
+    can Unsafe.PointerCast:
+        return blip_wrap_clocks_needed(blip_of(s), sample_count)
+
+def samples_avail_impl(s: mutable Sn76489&) -> i32:
+    can Unsafe.PointerCast:
+        return blip_wrap_samples_avail(blip_of(s))
+
+def end_frame_impl(s: mutable Sn76489&, time: u32) -> void:
+    can Unsafe.UncheckedIndex, Unsafe.PointerCast:
+        channel_sync_all(s, time)
+        clock_duration: u32 = s.channels[0.usize()].clock
+        i: mutable u32 = 0.u32()
+        while i < 4.u32():
+            s.channels[i.usize()].clock <- 0.u32()
+            i <- i + 1.u32()
+        blip_wrap_end_frame(blip_of(s), clock_duration)
+    return
+
+def read_samples_impl(s: mutable Sn76489&, out: mutable void&?, count: i32) -> i32:
+    can Unsafe.PointerCast:
+        return blip_wrap_read_samples(blip_of(s), out, count)
+
+def state_size_impl(s: mutable Sn76489&, include_blip: i32) -> u32:
+    can Unsafe.PointerCast:
+        base: u32 = 112.u32()
+        if include_blip != 0:
+            return base + blip_wrap_state_size(blip_of(s))
+        return base
+
+def as_ptr(s: mutable Sn76489&) -> mutable void&?:
+    can Unsafe.PointerCast:
+        return s.cast[usize].cast[mutable void&?]
+
+def off_ptr(data: mutable void&?, off: u32) -> mutable void&?:
+    can Unsafe.PointerCast:
+        return (data.cast[usize] + off.usize()).cast[mutable void&?]
+
+def save_state_impl(s: mutable Sn76489&, data: mutable void&?, size: u32, include_blip: i32) -> i32:
+    can Unsafe.PointerCast:
+        if size < state_size_impl(s, include_blip):
+            return 1
+        _ = memcpy(data, as_ptr(s), 112.usize())
+        if include_blip != 0:
+            _ = blip_wrap_save_state(blip_of(s), off_ptr(data, 112.u32()), size - 112.u32())
+    return 0
+
+def load_state_impl(s: mutable Sn76489&, data: mutable void&?, size: u32, include_blip: i32) -> i32:
+    can Unsafe.PointerCast:
+        if size < state_size_impl(s, include_blip):
+            return 1
+        _ = memcpy(as_ptr(s), data, 112.usize())
+        if include_blip != 0:
+            _ = blip_wrap_load_state(blip_of(s), off_ptr(data, 112.u32()), size - 112.u32())
+    return 0
+
+export fn psg_init(clock_rate: f64, sample_rate: f64) -> mutable Sn76489&? = init_impl
+export fn psg_quit(s: mutable Sn76489&?) -> void = quit_impl
+export fn psg_reset(s: mutable Sn76489&, lfsr_tapped_bit: u32, lfsr_feed_bit: u32) -> void = reset_impl
+export fn psg_write_io(s: mutable Sn76489&, value: u32, time: u32) -> void = write_io_impl
+export fn psg_gg_write_io(s: mutable Sn76489&, value: u32, time: u32) -> void = gg_write_io_impl
+export fn psg_set_channel_volume(s: mutable Sn76489&, channel_num: u32, volume: f32) -> void = set_channel_volume_impl
+export fn psg_set_master_volume(s: mutable Sn76489&, volume: f32) -> void = set_master_volume_impl
+export fn psg_set_bass(s: mutable Sn76489&, frequency: i32) -> void = set_bass_impl
+export fn psg_set_treble(s: mutable Sn76489&, treble_db: f64) -> void = set_treble_impl
+export fn psg_update_timestamp(s: mutable Sn76489&, time: i32) -> void = update_timestamp_impl
+export fn psg_clocks_needed(s: mutable Sn76489&, sample_count: i32) -> i32 = clocks_needed_impl
+export fn psg_samples_avaliable(s: mutable Sn76489&) -> i32 = samples_avail_impl
+export fn psg_end_frame(s: mutable Sn76489&, time: u32) -> void = end_frame_impl
+export fn psg_read_samples(s: mutable Sn76489&, out: mutable void&?, count: i32) -> i32 = read_samples_impl
+export fn psg_clear_samples(s: mutable Sn76489&) -> void = clear_impl
+export fn psg_state_size(s: mutable Sn76489&, include_blip: i32) -> u32 = state_size_impl
+export fn psg_save_state(s: mutable Sn76489&, data: mutable void&?, size: u32, include_blip: i32) -> i32 = save_state_impl
+export fn psg_load_state(s: mutable Sn76489&, data: mutable void&?, size: u32, include_blip: i32) -> i32 = load_state_impl

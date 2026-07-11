@@ -1,0 +1,644 @@
+# Elisa port of src/core/sms_savestate.c — module #7 (last).
+#
+# HAZARDS.md H4: do NOT reproduce the C *binary* format via a struct dump of
+# SMS_Core (its layout is a porting-internal accident, not portable). The
+# ORIGINAL C code doesn't do that either -- it defines its own on-disk
+# `struct Rts` (StateZ80/StateVdp/StateCart/... all explicit uint32_t/uint8_t
+# fields, no raw SMS_Core bytes) and assembles it field-by-field from
+# SMS_Core. That Rts layout IS the real "ABI" of a savestate blob (the C
+# source asserts `sizeof(struct Rts) == 58764`), so this port reproduces the
+# same field layout and byte offsets by hand (rather than via an Elisa
+# `layout(c)` struct, to avoid depending on whether Elisa's struct packing
+# matches C's exactly) and fills it by reading SMS_Core through byte OFFSETS
+# computed with a C offsetof oracle against the bitfield-widened
+# zig_src_patched/core/sms_types.h (see /tmp/off_savestate/off3.c), the same
+# technique src/joypad.elisa uses for its handful of fields.
+#
+# Rts byte layout (hand-derived from struct sizes in sms_savestate.c, summing
+# to exactly 58764 = the C static_assert):
+#   meta            @0      size 120
+#   z80             @120    size 128
+#   vdp             @248    size 16856
+#   cart            @17104  size 32868
+#   memory_control  @49972  size 24
+#   psg             @49996  size 512
+#   scheduler       @50508  size 64
+#   system_ram      @50572  size 8192   (end = 58764)
+#
+# vdp sub-offsets (relative to vdp@248): registers+0 cram+16 vram+80
+#   sprites+16464(16*16B) sprites_count+16720 addr+16724 code+16728
+#   cram_gg_latch+16732 vertical_scroll+16736 hcount+16740 vcount+16744
+#   line_counter+16748 buffer_read_data+16752 control_word+16756
+#   control_latch+16760 frame_interrupt_pending+16764 line_interrupt_pending+16768
+#   sprite_overflow+16772 sprite_collision+16776 fifth_sprite_num+16780
+#   state+16784 nmi_pending+16788
+# cart sub-offsets (relative to cart@17104): ram+0(32768) cart_mapper+32768(16)
+#   bios_mapper+32784(16) sram_used+32800 gg_regs+32804(8)
+#
+# SMS_Core absolute field offsets used to read/write the live emulator state
+# (verified against known anchors: port.a=87641, vdp.nmi_pending=54760):
+#   cpu@1056 (PC1058 SP1060 IXL1062 IXH1063 IYL1064 IYH1065 I1066 R1067
+#             main1068 alt1083 IFF1@1098 IFF2@1099 ei_delay@1100 exec_mode@1104)
+#   vdp@1108 (addr@1108 code@1112 sprites@1116[16*6] sprites_count@1212
+#             vram@1213[16384] cram@54464[64] cram_gg_latch@54528
+#             registers@54724[16] vertical_scroll@54740 hcount@54742
+#             vcount@54744 line_counter@54746 buffer_read_data@54747
+#             control_word@54748 control_latch@54750
+#             frame_interrupt_pending@54751 line_interrupt_pending@54752
+#             sprite_overflow@54753 sprite_collision@54754
+#             fifth_sprite_num@54755 state@54756 nmi_pending@54760)
+#   psg(ptr)@54768  cart@54784(mappers@+24,9B)  cart_bios@54824(mappers@+24)
+#   cart_ram@54864(ram[32768]@+0, used(bool)@+32768)
+#   port@87634(gg_regs[7]@+0 a@+7 b@+8)
+#   memory_control@87643 (6 bools, exp/cart/card/work/bios/io)
+#   system_ram@87649[8192]  crc@95844  system(enum)@95848 region@95852
+#   console@95856  scheduler@1024[32B opaque]
+
+@callconv(c)
+extern memcpy(dst: mutable void&?, src: void&?, n: usize) -> mutable void&?
+
+@callconv(c)
+extern memset(dst: mutable void&?, v: i32, n: usize) -> mutable void&?
+
+@callconv(c)
+extern z80_get_reg_main(sms: void&?, idx: u8) -> u8
+
+@callconv(c)
+extern z80_get_reg_alt(sms: void&?, idx: u8) -> u8
+
+@callconv(c)
+extern z80_set_reg_main(sms: mutable void&?, value: u8, idx: u8) -> void
+
+@callconv(c)
+extern z80_set_reg_alt(sms: mutable void&?, value: u8, idx: u8) -> void
+
+@callconv(c)
+extern mapper_update(sms: mutable void&?) -> void
+
+@callconv(c)
+extern vdp_mark_palette_dirty(sms: mutable void&?) -> void
+
+@callconv(c)
+extern scheduler_add_absolute(s: mutable void&?, id: u32, event_time: i32, cb: void&?, user: mutable void&?) -> void
+
+@callconv(c)
+extern scheduler_get_reset_event_id(s: void&?) -> u32
+
+@callconv(c)
+extern scheduler_state_size(s: void&?) -> u32
+
+@callconv(c)
+extern scheduler_save_state(s: void&?, data: mutable void&?, size: u32) -> i32
+
+@callconv(c)
+extern scheduler_load_state(s: mutable void&?, data: void&?, size: u32) -> i32
+
+@callconv(c)
+extern psg_state_size(psg: void&?, include_blip: i32) -> u32
+
+@callconv(c)
+extern psg_save_state(psg: void&?, data: mutable void&?, size: u32, include_blip: i32) -> i32
+
+@callconv(c)
+extern psg_load_state(psg: mutable void&?, data: void&?, size: u32, include_blip: i32) -> i32
+
+@callconv(c)
+extern vdp_on_event(user: mutable void&?, id: u32, late: u32) -> void
+
+@callconv(c)
+extern z80_on_irq_event(user: mutable void&?, id: u32, late: u32) -> void
+
+@callconv(c)
+extern z80_on_halt_event(user: mutable void&?, id: u32, late: u32) -> void
+
+@callconv(c)
+extern timeout_event(user: mutable void&?, id: u32, late: u32) -> void
+
+const STATE_MAGIC: u32 = 0x5E6A0535.u32()
+const STATE_VERSION_MAJOR: u32 = 2.u32()
+const STATE_VERSION_MINOR: u32 = 4.u32()
+
+const SCHEDULER_ID_VDP: u32 = 0.u32()
+const SCHEDULER_ID_IRQ: u32 = 1.u32()
+const SCHEDULER_ID_HALT: u32 = 2.u32()
+const SCHEDULER_ID_MAX: u32 = 5.u32()
+
+const RTS_SIZE: usize = 58764
+
+# ---- Rts (savestate blob) byte offsets ----
+const R_META: usize = 0
+const R_Z80: usize = 120
+const R_VDP: usize = 248
+const R_CART: usize = 17104
+const R_MC: usize = 49972
+const R_PSG: usize = 49996
+const R_SCHED: usize = 50508
+const R_SYSRAM: usize = 50572
+
+const RM_MAGIC: usize = 0
+const RM_NAME: usize = 4
+const RM_STATE_VERSION_MAJOR: usize = 40
+const RM_STATE_VERSION_MINOR: usize = 44
+const RM_STATE_SIZE: usize = 48
+const RM_ROM_CRC32: usize = 52
+const RM_REGION: usize = 56
+const RM_CONSOLE: usize = 60
+
+const RZ_PC: usize = 0
+const RZ_SP: usize = 4
+const RZ_IXL: usize = 8
+const RZ_IXH: usize = 12
+const RZ_IYL: usize = 16
+const RZ_IYH: usize = 20
+const RZ_I: usize = 24
+const RZ_R: usize = 28
+const RZ_REGSET: usize = 32   # [2] * 32 bytes (8 x u32: B C D E F H L A)
+const RZ_IFF1: usize = 96
+const RZ_IFF2: usize = 100
+const RZ_EI_DELAY: usize = 104
+const RZ_EXEC_MODE: usize = 108
+
+const RV_REGISTERS: usize = 0
+const RV_CRAM: usize = 16
+const RV_VRAM: usize = 80
+const RV_SPRITES: usize = 16464   # [16] * 16 bytes (y x tile_num colour, u32 each)
+const RV_SPRITES_COUNT: usize = 16720
+const RV_ADDR: usize = 16724
+const RV_CODE: usize = 16728
+const RV_CRAM_GG_LATCH: usize = 16732
+const RV_VERTICAL_SCROLL: usize = 16736
+const RV_HCOUNT: usize = 16740
+const RV_VCOUNT: usize = 16744
+const RV_LINE_COUNTER: usize = 16748
+const RV_BUFFER_READ_DATA: usize = 16752
+const RV_CONTROL_WORD: usize = 16756
+const RV_CONTROL_LATCH: usize = 16760
+const RV_FRAME_INT: usize = 16764
+const RV_LINE_INT: usize = 16768
+const RV_SPRITE_OVERFLOW: usize = 16772
+const RV_SPRITE_COLLISION: usize = 16776
+const RV_FIFTH_SPRITE_NUM: usize = 16780
+const RV_STATE: usize = 16784
+const RV_NMI_PENDING: usize = 16788
+
+const RC_RAM: usize = 0
+const RC_CART_MAPPER: usize = 32768
+const RC_BIOS_MAPPER: usize = 32784
+const RC_SRAM_USED: usize = 32800
+const RC_GG_REGS: usize = 32804
+
+const RMC_EXP: usize = 0
+const RMC_CART: usize = 4
+const RMC_CARD: usize = 8
+const RMC_WORK: usize = 12
+const RMC_BIOS: usize = 16
+const RMC_IO: usize = 20
+
+const MAPPERS_SIZE: usize = 9   # sizeof(struct SMS_Mappers)
+
+# ---- SMS_Core absolute byte offsets ----
+const OFF_CPU_PC: usize = 1058
+const OFF_CPU_SP: usize = 1060
+const OFF_CPU_IXL: usize = 1062
+const OFF_CPU_IXH: usize = 1063
+const OFF_CPU_IYL: usize = 1064
+const OFF_CPU_IYH: usize = 1065
+const OFF_CPU_I: usize = 1066
+const OFF_CPU_R: usize = 1067
+const OFF_CPU_MAIN: usize = 1068
+const OFF_CPU_ALT: usize = 1083
+const OFF_CPU_IFF1: usize = 1098
+const OFF_CPU_IFF2: usize = 1099
+const OFF_CPU_EI_DELAY: usize = 1100
+const OFF_CPU_EXEC_MODE: usize = 1104
+
+const OFF_VDP_ADDR: usize = 1108
+const OFF_VDP_CODE: usize = 1112
+const OFF_VDP_SPRITES: usize = 1116
+const OFF_VDP_SPRITES_COUNT: usize = 1212
+const OFF_VDP_VRAM: usize = 1213
+const OFF_VDP_CRAM: usize = 54464
+const OFF_VDP_CRAM_GG_LATCH: usize = 54528
+const OFF_VDP_REGISTERS: usize = 54724
+const OFF_VDP_VERTICAL_SCROLL: usize = 54740
+const OFF_VDP_HCOUNT: usize = 54742
+const OFF_VDP_VCOUNT: usize = 54744
+const OFF_VDP_LINE_COUNTER: usize = 54746
+const OFF_VDP_BUFFER_READ_DATA: usize = 54747
+const OFF_VDP_CONTROL_WORD: usize = 54748
+const OFF_VDP_CONTROL_LATCH: usize = 54750
+const OFF_VDP_FRAME_INTERRUPT_PENDING: usize = 54751
+const OFF_VDP_LINE_INTERRUPT_PENDING: usize = 54752
+const OFF_VDP_SPRITE_OVERFLOW: usize = 54753
+const OFF_VDP_SPRITE_COLLISION: usize = 54754
+const OFF_VDP_FIFTH_SPRITE_NUM: usize = 54755
+const OFF_VDP_STATE: usize = 54756
+const OFF_VDP_NMI_PENDING: usize = 54760
+
+const OFF_PSG_PTR: usize = 54768
+const OFF_CART_MAPPERS: usize = 54808
+const OFF_CART_BIOS_MAPPERS: usize = 54848
+const OFF_CART_RAM: usize = 54864
+const OFF_CART_RAM_USED: usize = 87632
+
+const OFF_PORT_GG_REGS: usize = 87634
+const OFF_PORT_A: usize = 87641
+const OFF_PORT_B: usize = 87642
+
+const OFF_MC_EXP: usize = 87643
+const OFF_MC_CART: usize = 87644
+const OFF_MC_CARD: usize = 87645
+const OFF_MC_WORK: usize = 87646
+const OFF_MC_BIOS: usize = 87647
+const OFF_MC_IO: usize = 87648
+
+const OFF_SYSTEM_RAM: usize = 87649
+const OFF_CRC: usize = 95844
+const OFF_SYSTEM: usize = 95848
+const OFF_REGION: usize = 95852
+const OFF_CONSOLE: usize = 95856
+const OFF_SCHEDULER: usize = 1024
+
+# scheduler_has_event / scheduler_get_event_cycles_absolute are `static
+# inline` in scheduler.h (compiled into every CALLER, not exported as real
+# symbols by the Zig scheduler object) -- reimplement them here against the
+# Scheduler struct layout from src/scheduler.elisa:
+#   { i32 cycles@0; u32 next_event_id@4; usize events@8; usize callbacks@16; u32 max_events@24 }
+#   events -> SchedulerEvent { i32 time } array, stride 4.
+const OFF_SCHED_EVENTS: usize = 8
+const SCHED_EVENT_STRIDE: usize = 4
+const SCHED_DISABLE: i32 = 2147483647
+
+# ---- raw byte accessors ----
+
+def addr_of(base: void&?, off: usize) -> usize:
+    can Unsafe.PointerCast:
+        return base.cast[usize] + off
+
+def get_u8(base: void&?, off: usize) -> u8:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex:
+        r: mutable u8& = addr_of(base, off).cast[mutable u8&]
+        return r[0.usize()]
+
+def set_u8(base: mutable void&?, off: usize, v: u8) -> void:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex:
+        r: mutable u8& = addr_of(base, off).cast[mutable u8&]
+        r[0.usize()] <- v
+    return
+
+def get_u16(base: void&?, off: usize) -> u16:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex:
+        r: mutable u16& = addr_of(base, off).cast[mutable u16&]
+        return r[0.usize()]
+
+def set_u16(base: mutable void&?, off: usize, v: u16) -> void:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex:
+        r: mutable u16& = addr_of(base, off).cast[mutable u16&]
+        r[0.usize()] <- v
+    return
+
+def get_u32(base: void&?, off: usize) -> u32:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex:
+        r: mutable u32& = addr_of(base, off).cast[mutable u32&]
+        return r[0.usize()]
+
+def set_u32(base: mutable void&?, off: usize, v: u32) -> void:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex:
+        r: mutable u32& = addr_of(base, off).cast[mutable u32&]
+        r[0.usize()] <- v
+    return
+
+def get_usize(base: void&?, off: usize) -> usize:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex:
+        r: mutable usize& = addr_of(base, off).cast[mutable usize&]
+        return r[0.usize()]
+
+def get_i32(base: void&?, off: usize) -> i32:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex:
+        return get_u32(base, off).i32()
+
+def sched_has_event(sched: void&?, id: u32) -> bool:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex:
+        events_ptr: usize = get_usize(sched, OFF_SCHED_EVENTS)
+        t: i32 = get_i32(events_ptr.cast[void&?], id.usize() * SCHED_EVENT_STRIDE)
+        return t != SCHED_DISABLE
+
+def sched_get_event_cycles_absolute(sched: void&?, id: u32) -> i32:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex:
+        events_ptr: usize = get_usize(sched, OFF_SCHED_EVENTS)
+        return get_i32(events_ptr.cast[void&?], id.usize() * SCHED_EVENT_STRIDE)
+
+def field_ptr(base: mutable void&?, off: usize) -> mutable void&?:
+    can Unsafe.PointerCast:
+        return addr_of(base, off).cast[mutable void&?]
+
+def field_ptr_const(base: void&?, off: usize) -> void&?:
+    can Unsafe.PointerCast:
+        return addr_of(base, off).cast[void&?]
+
+def get_psg_ptr(sms: void&?) -> void&?:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex:
+        return get_usize(sms, OFF_PSG_PTR).cast[void&?]
+
+# ---- config handling (nullable const SMS_StateConfig*: {bool fast; bool include_psg_blip;}) ----
+
+def is_null(p: void&?) -> bool:
+    can Unsafe.PointerCast:
+        return p.cast[usize] == 0.usize()
+
+def config_fast(config: void&?) -> u8:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex:
+        if is_null(config):
+            return 0.u8()
+        return get_u8(config, 0)
+
+def config_include_psg_blip(config: void&?) -> i32:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex:
+        if is_null(config):
+            return 0
+        return get_u8(config, 1).i32()
+
+# ---- size ----
+
+def state_size_impl(sms: void&?, config: void&?) -> usize:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex:
+        size: mutable usize = RTS_SIZE
+        if config_include_psg_blip(config) != 0:
+            size <- size + psg_state_size(get_psg_ptr(sms), 1).usize()
+        return size
+    return RTS_SIZE
+
+# ---- savestate ----
+
+def savestate_impl(sms: void&?, data: mutable void&?, size: usize, config: void&?) -> u8:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex, Unsafe.StaleRef:
+        state_size: usize = state_size_impl(sms, config)
+        if size < state_size:
+            return 0.u8()
+
+        if config_fast(config) == 0.u8():
+            memset(data, 0, RTS_SIZE)
+
+        # --- meta ---
+        set_u32(data, R_META + RM_MAGIC, STATE_MAGIC)
+        set_u8(data, R_META + RM_NAME + 0, 84.u8())   # 'T'
+        set_u8(data, R_META + RM_NAME + 1, 111.u8())  # 'o'
+        set_u8(data, R_META + RM_NAME + 2, 116.u8())  # 't'
+        set_u8(data, R_META + RM_NAME + 3, 97.u8())   # 'a'
+        set_u8(data, R_META + RM_NAME + 4, 108.u8())  # 'l'
+        set_u8(data, R_META + RM_NAME + 5, 83.u8())   # 'S'
+        set_u8(data, R_META + RM_NAME + 6, 77.u8())   # 'M'
+        set_u8(data, R_META + RM_NAME + 7, 83.u8())   # 'S'
+        set_u8(data, R_META + RM_NAME + 8, 0.u8())
+        set_u32(data, R_META + RM_STATE_VERSION_MAJOR, STATE_VERSION_MAJOR)
+        set_u32(data, R_META + RM_STATE_VERSION_MINOR, STATE_VERSION_MINOR)
+        set_u32(data, R_META + RM_STATE_SIZE, state_size.u32())
+        set_u32(data, R_META + RM_ROM_CRC32, get_u32(sms, OFF_CRC))
+        set_u32(data, R_META + RM_REGION, get_u32(sms, OFF_REGION))
+        set_u32(data, R_META + RM_CONSOLE, get_u32(sms, OFF_CONSOLE))
+
+        # --- z80 ---
+        set_u32(data, R_Z80 + RZ_PC, get_u16(sms, OFF_CPU_PC).u32())
+        set_u32(data, R_Z80 + RZ_SP, get_u16(sms, OFF_CPU_SP).u32())
+        set_u32(data, R_Z80 + RZ_IXL, get_u8(sms, OFF_CPU_IXL).u32())
+        set_u32(data, R_Z80 + RZ_IXH, get_u8(sms, OFF_CPU_IXH).u32())
+        set_u32(data, R_Z80 + RZ_IYL, get_u8(sms, OFF_CPU_IYL).u32())
+        set_u32(data, R_Z80 + RZ_IYH, get_u8(sms, OFF_CPU_IYH).u32())
+        set_u32(data, R_Z80 + RZ_I, get_u8(sms, OFF_CPU_I).u32())
+        set_u32(data, R_Z80 + RZ_R, get_u8(sms, OFF_CPU_R).u32())
+
+        set_u32(data, R_Z80 + RZ_REGSET + 0, get_u8(sms, OFF_CPU_MAIN + 0).u32())   # B
+        set_u32(data, R_Z80 + RZ_REGSET + 4, get_u8(sms, OFF_CPU_MAIN + 1).u32())   # C
+        set_u32(data, R_Z80 + RZ_REGSET + 8, get_u8(sms, OFF_CPU_MAIN + 2).u32())   # D
+        set_u32(data, R_Z80 + RZ_REGSET + 12, get_u8(sms, OFF_CPU_MAIN + 3).u32())  # E
+        set_u32(data, R_Z80 + RZ_REGSET + 16, z80_get_reg_main(sms, 6.u8()).u32())  # F
+        set_u32(data, R_Z80 + RZ_REGSET + 20, get_u8(sms, OFF_CPU_MAIN + 4).u32())  # H
+        set_u32(data, R_Z80 + RZ_REGSET + 24, get_u8(sms, OFF_CPU_MAIN + 5).u32())  # L
+        set_u32(data, R_Z80 + RZ_REGSET + 28, get_u8(sms, OFF_CPU_MAIN + 6).u32())  # A
+
+        set_u32(data, R_Z80 + RZ_REGSET + 32 + 0, get_u8(sms, OFF_CPU_ALT + 0).u32())
+        set_u32(data, R_Z80 + RZ_REGSET + 32 + 4, get_u8(sms, OFF_CPU_ALT + 1).u32())
+        set_u32(data, R_Z80 + RZ_REGSET + 32 + 8, get_u8(sms, OFF_CPU_ALT + 2).u32())
+        set_u32(data, R_Z80 + RZ_REGSET + 32 + 12, get_u8(sms, OFF_CPU_ALT + 3).u32())
+        set_u32(data, R_Z80 + RZ_REGSET + 32 + 16, z80_get_reg_alt(sms, 6.u8()).u32())
+        set_u32(data, R_Z80 + RZ_REGSET + 32 + 20, get_u8(sms, OFF_CPU_ALT + 4).u32())
+        set_u32(data, R_Z80 + RZ_REGSET + 32 + 24, get_u8(sms, OFF_CPU_ALT + 5).u32())
+        set_u32(data, R_Z80 + RZ_REGSET + 32 + 28, get_u8(sms, OFF_CPU_ALT + 6).u32())
+
+        set_u32(data, R_Z80 + RZ_IFF1, get_u8(sms, OFF_CPU_IFF1).u32())
+        set_u32(data, R_Z80 + RZ_IFF2, get_u8(sms, OFF_CPU_IFF2).u32())
+        set_u32(data, R_Z80 + RZ_EI_DELAY, get_u8(sms, OFF_CPU_EI_DELAY).u32())
+        set_u32(data, R_Z80 + RZ_EXEC_MODE, get_u32(sms, OFF_CPU_EXEC_MODE))
+
+        # --- vdp ---
+        memcpy(field_ptr(data, R_VDP + RV_REGISTERS), field_ptr_const(sms, OFF_VDP_REGISTERS), 16)
+        memcpy(field_ptr(data, R_VDP + RV_CRAM), field_ptr_const(sms, OFF_VDP_CRAM), 64)
+        memcpy(field_ptr(data, R_VDP + RV_VRAM), field_ptr_const(sms, OFF_VDP_VRAM), 16384)
+
+        si: mutable usize = 0
+        while si < 16:
+            sbase: usize = OFF_VDP_SPRITES + si * 6
+            dbase: usize = R_VDP + RV_SPRITES + si * 16
+            set_u32(data, dbase + 0, get_u16(sms, sbase + 0).u32())   # y
+            set_u32(data, dbase + 4, get_u16(sms, sbase + 2).u32())   # x
+            set_u32(data, dbase + 8, get_u8(sms, sbase + 4).u32())    # tile_num
+            set_u32(data, dbase + 12, get_u8(sms, sbase + 5).u32())   # colour
+            si <- si + 1
+
+        set_u32(data, R_VDP + RV_SPRITES_COUNT, get_u8(sms, OFF_VDP_SPRITES_COUNT).u32())
+        set_u32(data, R_VDP + RV_ADDR, get_u16(sms, OFF_VDP_ADDR).u32())
+        set_u32(data, R_VDP + RV_CODE, get_u32(sms, OFF_VDP_CODE))
+        set_u32(data, R_VDP + RV_CRAM_GG_LATCH, get_u8(sms, OFF_VDP_CRAM_GG_LATCH).u32())
+        set_u32(data, R_VDP + RV_VERTICAL_SCROLL, get_u8(sms, OFF_VDP_VERTICAL_SCROLL).u32())
+        set_u32(data, R_VDP + RV_HCOUNT, get_u16(sms, OFF_VDP_HCOUNT).u32())
+        set_u32(data, R_VDP + RV_VCOUNT, get_u16(sms, OFF_VDP_VCOUNT).u32())
+        set_u32(data, R_VDP + RV_LINE_COUNTER, get_u8(sms, OFF_VDP_LINE_COUNTER).u32())
+        set_u32(data, R_VDP + RV_BUFFER_READ_DATA, get_u8(sms, OFF_VDP_BUFFER_READ_DATA).u32())
+        set_u32(data, R_VDP + RV_CONTROL_WORD, get_u16(sms, OFF_VDP_CONTROL_WORD).u32())
+        set_u32(data, R_VDP + RV_CONTROL_LATCH, get_u8(sms, OFF_VDP_CONTROL_LATCH).u32())
+        set_u32(data, R_VDP + RV_FRAME_INT, get_u8(sms, OFF_VDP_FRAME_INTERRUPT_PENDING).u32())
+        set_u32(data, R_VDP + RV_LINE_INT, get_u8(sms, OFF_VDP_LINE_INTERRUPT_PENDING).u32())
+        set_u32(data, R_VDP + RV_SPRITE_OVERFLOW, get_u8(sms, OFF_VDP_SPRITE_OVERFLOW).u32())
+        set_u32(data, R_VDP + RV_SPRITE_COLLISION, get_u8(sms, OFF_VDP_SPRITE_COLLISION).u32())
+        set_u32(data, R_VDP + RV_FIFTH_SPRITE_NUM, get_u8(sms, OFF_VDP_FIFTH_SPRITE_NUM).u32())
+        set_u32(data, R_VDP + RV_STATE, get_u32(sms, OFF_VDP_STATE))
+        set_u32(data, R_VDP + RV_NMI_PENDING, get_u8(sms, OFF_VDP_NMI_PENDING).u32())
+
+        # --- cart ---
+        memcpy(field_ptr(data, R_CART + RC_RAM), field_ptr_const(sms, OFF_CART_RAM), 32768)
+        set_u32(data, R_CART + RC_SRAM_USED, get_u8(sms, OFF_CART_RAM_USED).u32())
+        memcpy(field_ptr(data, R_CART + RC_GG_REGS), field_ptr_const(sms, OFF_PORT_GG_REGS), 8)
+        memcpy(field_ptr(data, R_CART + RC_CART_MAPPER), field_ptr_const(sms, OFF_CART_MAPPERS), MAPPERS_SIZE)
+        memcpy(field_ptr(data, R_CART + RC_BIOS_MAPPER), field_ptr_const(sms, OFF_CART_BIOS_MAPPERS), MAPPERS_SIZE)
+
+        # --- memory_control ---
+        set_u32(data, R_MC + RMC_EXP, get_u8(sms, OFF_MC_EXP).u32())
+        set_u32(data, R_MC + RMC_CART, get_u8(sms, OFF_MC_CART).u32())
+        set_u32(data, R_MC + RMC_CARD, get_u8(sms, OFF_MC_CARD).u32())
+        set_u32(data, R_MC + RMC_WORK, get_u8(sms, OFF_MC_WORK).u32())
+        set_u32(data, R_MC + RMC_BIOS, get_u8(sms, OFF_MC_BIOS).u32())
+        set_u32(data, R_MC + RMC_IO, get_u8(sms, OFF_MC_IO).u32())
+
+        # --- apu ---
+        psg_ptr: void&? = get_psg_ptr(sms)
+        if config_include_psg_blip(config) != 0:
+            psg_save_state(psg_ptr, field_ptr(data, RTS_SIZE), (state_size - RTS_SIZE).u32(), 1)
+        else:
+            psg_save_state(psg_ptr, field_ptr(data, R_PSG), 512.u32(), 0)
+
+        # --- scheduler ---
+        scheduler_save_state(field_ptr_const(sms, OFF_SCHEDULER), field_ptr(data, R_SCHED), 64.u32())
+
+        # --- system_ram ---
+        memcpy(field_ptr(data, R_SYSRAM), field_ptr_const(sms, OFF_SYSTEM_RAM), 8192)
+
+        return 1.u8()
+    return 0.u8()
+
+# ---- loadstate ----
+
+def loadstate_impl(sms: mutable void&?, data: void&?, size: usize, config: void&?) -> u8:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex, Unsafe.StaleRef:
+        state_size: usize = state_size_impl(sms, config)
+        if size < state_size:
+            return 0.u8()
+
+        if get_u32(data, R_META + RM_MAGIC) != STATE_MAGIC:
+            return 0.u8()
+        if get_u32(data, R_META + RM_ROM_CRC32) != get_u32(sms, OFF_CRC):
+            return 0.u8()
+        if get_u32(data, R_META + RM_STATE_VERSION_MAJOR) != STATE_VERSION_MAJOR:
+            return 0.u8()
+        if get_u32(data, R_META + RM_REGION) != get_u32(sms, OFF_REGION):
+            return 0.u8()
+        if get_u32(data, R_META + RM_CONSOLE) != get_u32(sms, OFF_CONSOLE):
+            return 0.u8()
+
+        # --- z80 ---
+        set_u16(sms, OFF_CPU_PC, get_u32(data, R_Z80 + RZ_PC).u16())
+        set_u16(sms, OFF_CPU_SP, get_u32(data, R_Z80 + RZ_SP).u16())
+        set_u8(sms, OFF_CPU_IXL, get_u32(data, R_Z80 + RZ_IXL).u8())
+        set_u8(sms, OFF_CPU_IXH, get_u32(data, R_Z80 + RZ_IXH).u8())
+        set_u8(sms, OFF_CPU_IYL, get_u32(data, R_Z80 + RZ_IYL).u8())
+        set_u8(sms, OFF_CPU_IYH, get_u32(data, R_Z80 + RZ_IYH).u8())
+        set_u8(sms, OFF_CPU_I, get_u32(data, R_Z80 + RZ_I).u8())
+        set_u8(sms, OFF_CPU_R, get_u32(data, R_Z80 + RZ_R).u8())
+
+        set_u8(sms, OFF_CPU_MAIN + 0, get_u32(data, R_Z80 + RZ_REGSET + 0).u8())
+        set_u8(sms, OFF_CPU_MAIN + 1, get_u32(data, R_Z80 + RZ_REGSET + 4).u8())
+        set_u8(sms, OFF_CPU_MAIN + 2, get_u32(data, R_Z80 + RZ_REGSET + 8).u8())
+        set_u8(sms, OFF_CPU_MAIN + 3, get_u32(data, R_Z80 + RZ_REGSET + 12).u8())
+        z80_set_reg_main(sms, get_u32(data, R_Z80 + RZ_REGSET + 16).u8(), 6.u8())
+        set_u8(sms, OFF_CPU_MAIN + 4, get_u32(data, R_Z80 + RZ_REGSET + 20).u8())
+        set_u8(sms, OFF_CPU_MAIN + 5, get_u32(data, R_Z80 + RZ_REGSET + 24).u8())
+        set_u8(sms, OFF_CPU_MAIN + 6, get_u32(data, R_Z80 + RZ_REGSET + 28).u8())
+
+        set_u8(sms, OFF_CPU_ALT + 0, get_u32(data, R_Z80 + RZ_REGSET + 32 + 0).u8())
+        set_u8(sms, OFF_CPU_ALT + 1, get_u32(data, R_Z80 + RZ_REGSET + 32 + 4).u8())
+        set_u8(sms, OFF_CPU_ALT + 2, get_u32(data, R_Z80 + RZ_REGSET + 32 + 8).u8())
+        set_u8(sms, OFF_CPU_ALT + 3, get_u32(data, R_Z80 + RZ_REGSET + 32 + 12).u8())
+        z80_set_reg_alt(sms, get_u32(data, R_Z80 + RZ_REGSET + 32 + 16).u8(), 6.u8())
+        set_u8(sms, OFF_CPU_ALT + 4, get_u32(data, R_Z80 + RZ_REGSET + 32 + 20).u8())
+        set_u8(sms, OFF_CPU_ALT + 5, get_u32(data, R_Z80 + RZ_REGSET + 32 + 24).u8())
+        set_u8(sms, OFF_CPU_ALT + 6, get_u32(data, R_Z80 + RZ_REGSET + 32 + 28).u8())
+
+        set_u8(sms, OFF_CPU_IFF1, get_u32(data, R_Z80 + RZ_IFF1).u8())
+        set_u8(sms, OFF_CPU_IFF2, get_u32(data, R_Z80 + RZ_IFF2).u8())
+        set_u8(sms, OFF_CPU_EI_DELAY, get_u32(data, R_Z80 + RZ_EI_DELAY).u8())
+        set_u32(sms, OFF_CPU_EXEC_MODE, get_u32(data, R_Z80 + RZ_EXEC_MODE))
+
+        # --- vdp ---
+        memcpy(field_ptr(sms, OFF_VDP_REGISTERS), field_ptr_const(data, R_VDP + RV_REGISTERS), 16)
+        memcpy(field_ptr(sms, OFF_VDP_CRAM), field_ptr_const(data, R_VDP + RV_CRAM), 64)
+        memcpy(field_ptr(sms, OFF_VDP_VRAM), field_ptr_const(data, R_VDP + RV_VRAM), 16384)
+
+        li: mutable usize = 0
+        while li < 16:
+            sbase: usize = R_VDP + RV_SPRITES + li * 16
+            dbase: usize = OFF_VDP_SPRITES + li * 6
+            set_u16(sms, dbase + 0, get_u32(data, sbase + 0).u16())   # y
+            set_u16(sms, dbase + 2, get_u32(data, sbase + 4).u16())   # x
+            set_u8(sms, dbase + 4, get_u32(data, sbase + 8).u8())     # tile_num
+            set_u8(sms, dbase + 5, get_u32(data, sbase + 12).u8())    # colour
+            li <- li + 1
+
+        set_u8(sms, OFF_VDP_SPRITES_COUNT, get_u32(data, R_VDP + RV_SPRITES_COUNT).u8())
+        set_u16(sms, OFF_VDP_ADDR, get_u32(data, R_VDP + RV_ADDR).u16())
+        set_u32(sms, OFF_VDP_CODE, get_u32(data, R_VDP + RV_CODE))
+        set_u8(sms, OFF_VDP_CRAM_GG_LATCH, get_u32(data, R_VDP + RV_CRAM_GG_LATCH).u8())
+        set_u8(sms, OFF_VDP_VERTICAL_SCROLL, get_u32(data, R_VDP + RV_VERTICAL_SCROLL).u8())
+        set_u16(sms, OFF_VDP_HCOUNT, get_u32(data, R_VDP + RV_HCOUNT).u16())
+        set_u16(sms, OFF_VDP_VCOUNT, get_u32(data, R_VDP + RV_VCOUNT).u16())
+        set_u8(sms, OFF_VDP_LINE_COUNTER, get_u32(data, R_VDP + RV_LINE_COUNTER).u8())
+        set_u8(sms, OFF_VDP_BUFFER_READ_DATA, get_u32(data, R_VDP + RV_BUFFER_READ_DATA).u8())
+        set_u16(sms, OFF_VDP_CONTROL_WORD, get_u32(data, R_VDP + RV_CONTROL_WORD).u16())
+        set_u8(sms, OFF_VDP_CONTROL_LATCH, get_u32(data, R_VDP + RV_CONTROL_LATCH).u8())
+        set_u8(sms, OFF_VDP_FRAME_INTERRUPT_PENDING, get_u32(data, R_VDP + RV_FRAME_INT).u8())
+        set_u8(sms, OFF_VDP_LINE_INTERRUPT_PENDING, get_u32(data, R_VDP + RV_LINE_INT).u8())
+        set_u8(sms, OFF_VDP_SPRITE_OVERFLOW, get_u32(data, R_VDP + RV_SPRITE_OVERFLOW).u8())
+        set_u8(sms, OFF_VDP_SPRITE_COLLISION, get_u32(data, R_VDP + RV_SPRITE_COLLISION).u8())
+        set_u8(sms, OFF_VDP_FIFTH_SPRITE_NUM, get_u32(data, R_VDP + RV_FIFTH_SPRITE_NUM).u8())
+        set_u32(sms, OFF_VDP_STATE, get_u32(data, R_VDP + RV_STATE))
+        set_u8(sms, OFF_VDP_NMI_PENDING, get_u32(data, R_VDP + RV_NMI_PENDING).u8())
+
+        # --- cart ---
+        memcpy(field_ptr(sms, OFF_CART_RAM), field_ptr_const(data, R_CART + RC_RAM), 32768)
+        memcpy(field_ptr(sms, OFF_CART_MAPPERS), field_ptr_const(data, R_CART + RC_CART_MAPPER), MAPPERS_SIZE)
+        memcpy(field_ptr(sms, OFF_CART_BIOS_MAPPERS), field_ptr_const(data, R_CART + RC_BIOS_MAPPER), MAPPERS_SIZE)
+        set_u8(sms, OFF_CART_RAM_USED, get_u32(data, R_CART + RC_SRAM_USED).u8())
+
+        # gg_regs only restored if state_version >= 2.3 (always true here: we
+        # only ever write STATE_VERSION_MINOR=4, but stay faithful to the C
+        # guard for savestates produced elsewhere).
+        state_ver: usize = (get_u32(data, R_META + RM_STATE_VERSION_MAJOR).usize() << 16.usize()) | get_u32(data, R_META + RM_STATE_VERSION_MINOR).usize()
+        want_ver: usize = (2.usize() << 16.usize()) | 3.usize()
+        if state_ver >= want_ver:
+            memcpy(field_ptr(sms, OFF_PORT_GG_REGS), field_ptr_const(data, R_CART + RC_GG_REGS), 8)
+
+        # --- memory_control ---
+        set_u8(sms, OFF_MC_EXP, get_u32(data, R_MC + RMC_EXP).u8())
+        set_u8(sms, OFF_MC_CART, get_u32(data, R_MC + RMC_CART).u8())
+        set_u8(sms, OFF_MC_CARD, get_u32(data, R_MC + RMC_CARD).u8())
+        set_u8(sms, OFF_MC_WORK, get_u32(data, R_MC + RMC_WORK).u8())
+        set_u8(sms, OFF_MC_BIOS, get_u32(data, R_MC + RMC_BIOS).u8())
+        set_u8(sms, OFF_MC_IO, get_u32(data, R_MC + RMC_IO).u8())
+
+        # --- apu ---
+        psg_ptr: mutable void&? = get_psg_ptr(sms)
+        if config_include_psg_blip(config) != 0:
+            psg_load_state(psg_ptr, field_ptr_const(data, RTS_SIZE), (state_size - RTS_SIZE).u32(), 1)
+        else:
+            psg_load_state(psg_ptr, field_ptr_const(data, R_PSG), 512.u32(), 0)
+
+        # --- scheduler ---
+        scheduler_load_state(field_ptr(sms, OFF_SCHEDULER), field_ptr_const(data, R_SCHED), 64.u32())
+
+        sched: void&? = field_ptr_const(sms, OFF_SCHEDULER)
+        eid: mutable u32 = 0.u32()
+        while eid < SCHEDULER_ID_MAX:
+            if sched_has_event(sched, eid):
+                cycles: i32 = sched_get_event_cycles_absolute(sched, eid)
+                if eid == SCHEDULER_ID_VDP:
+                    scheduler_add_absolute(field_ptr(sms, OFF_SCHEDULER), eid, cycles, vdp_on_event.cast[void&?], sms)
+                elif eid == SCHEDULER_ID_IRQ:
+                    scheduler_add_absolute(field_ptr(sms, OFF_SCHEDULER), eid, cycles, z80_on_irq_event.cast[void&?], sms)
+                elif eid == SCHEDULER_ID_HALT:
+                    scheduler_add_absolute(field_ptr(sms, OFF_SCHEDULER), eid, cycles, z80_on_halt_event.cast[void&?], sms)
+            eid <- eid + 1.u32()
+
+        reset_id: u32 = scheduler_get_reset_event_id(sched)
+        reset_cycles: i32 = sched_get_event_cycles_absolute(sched, reset_id)
+        scheduler_add_absolute(field_ptr(sms, OFF_SCHEDULER), reset_id, reset_cycles, timeout_event.cast[void&?], sms)
+
+        # --- system_ram ---
+        memcpy(field_ptr(sms, OFF_SYSTEM_RAM), field_ptr_const(data, R_SYSRAM), 8192)
+
+        mapper_update(sms)
+        vdp_mark_palette_dirty(sms)
+
+        return 1.u8()
+    return 0.u8()
+
+export fn SMS_get_state_size(sms: void&?, config: void&?) -> usize = state_size_impl
+export fn SMS_savestate(sms: void&?, data: mutable void&?, size: usize, config: void&?) -> u8 = savestate_impl
+export fn SMS_loadstate(sms: mutable void&?, data: void&?, size: usize, config: void&?) -> u8 = loadstate_impl

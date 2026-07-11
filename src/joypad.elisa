@@ -1,0 +1,104 @@
+# Elisa port of src/core/sms_joypad.c — module #3.
+# joypad touches only a few SMS_Core fields, so instead of modeling the whole
+# (96 KB) struct it accesses them by OFFSET (computed via offsetof against the
+# bitfield-widened zig_src_patched layout — see /tmp/off.c). If SMS_Core's layout
+# changes these must be regenerated.
+const OFF_PORT_A: usize = 87641
+const OFF_PORT_B: usize = 87642
+const OFF_GG0: usize = 87634
+const OFF_INPUT_CB: usize = 95976
+const OFF_USERDATA: usize = 95984
+const OFF_NMI: usize = 54760
+
+const A_UP: u8 = 1
+const A_DOWN: u8 = 2
+const A_LEFT: u8 = 4
+const A_RIGHT: u8 = 8
+const B_RESET: u8 = 16
+const B_PAUSE: u8 = 32
+
+@callconv(c)
+extern SMS_is_system_type_gg(sms: mutable void&?) -> bool
+
+def get_u8(sms: mutable void&?, off: usize) -> u8:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex:
+        r: mutable u8& = (sms.cast[usize] + off).cast[mutable u8&]
+        return r[0.usize()]
+
+def set_u8(sms: mutable void&?, off: usize, v: u8) -> void:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex:
+        r: mutable u8& = (sms.cast[usize] + off).cast[mutable u8&]
+        r[0.usize()] <- v
+    return
+
+def get_word(sms: mutable void&?, off: usize) -> usize:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex:
+        r: mutable usize& = (sms.cast[usize] + off).cast[mutable usize&]
+        return r[0.usize()]
+
+def is_button_down(pin: u8, button: u8) -> bool:
+    return (pin & button) == 0.u8()
+
+def set_port_a(sms: mutable void&?, pin: u8, down: bool) -> void:
+    if down:
+        set_u8(sms, OFF_PORT_A, get_u8(sms, OFF_PORT_A) & (pin ^ 255.u8()))
+        if (pin & A_RIGHT) != 0.u8():
+            set_u8(sms, OFF_PORT_A, get_u8(sms, OFF_PORT_A) | A_LEFT)
+        elif (pin & A_LEFT) != 0.u8():
+            set_u8(sms, OFF_PORT_A, get_u8(sms, OFF_PORT_A) | A_RIGHT)
+        if (pin & A_UP) != 0.u8():
+            set_u8(sms, OFF_PORT_A, get_u8(sms, OFF_PORT_A) | A_DOWN)
+        elif (pin & A_DOWN) != 0.u8():
+            set_u8(sms, OFF_PORT_A, get_u8(sms, OFF_PORT_A) | A_UP)
+    else:
+        set_u8(sms, OFF_PORT_A, get_u8(sms, OFF_PORT_A) | pin)
+    return
+
+def set_port_b(sms: mutable void&?, pin: u8, down: bool) -> void:
+    if SMS_is_system_type_gg(sms):
+        if (pin & B_PAUSE) != 0.u8():
+            if down:
+                set_u8(sms, OFF_GG0, get_u8(sms, OFF_GG0) & 127.u8())
+            else:
+                set_u8(sms, OFF_GG0, get_u8(sms, OFF_GG0) | 128.u8())
+    else:
+        if (pin & B_PAUSE) != 0.u8():
+            portb: u8 = get_u8(sms, OFF_PORT_B)
+            if (not is_button_down(portb, B_PAUSE)) and down:
+                set_u8(sms, OFF_NMI, 1.u8())
+            elif is_button_down(portb, B_PAUSE) and (not down):
+                set_u8(sms, OFF_NMI, 0.u8())
+    if down:
+        set_u8(sms, OFF_PORT_B, get_u8(sms, OFF_PORT_B) & (pin ^ 255.u8()))
+    else:
+        set_u8(sms, OFF_PORT_B, get_u8(sms, OFF_PORT_B) | pin)
+    return
+
+def poll_impl(sms: mutable void&?, port: i32) -> void:
+    can Unsafe.PointerCast:
+        cb_word: usize = get_word(sms, OFF_INPUT_CB)
+        if cb_word != 0.usize():
+            user: mutable void&? = get_word(sms, OFF_USERDATA).cast[mutable void&?]
+            f: fn(mutable void&?, i32) -> void = cb_word.cast[fn(mutable void&?, i32) -> void]
+            f(user, port)
+    return
+
+def read_impl(sms: mutable void&?, port: i32) -> u8:
+    poll_impl(sms, port)
+    if port == 0:
+        return get_u8(sms, OFF_PORT_A)
+    value: mutable u8 = get_u8(sms, OFF_PORT_B)
+    if SMS_is_system_type_gg(sms):
+        value <- value | B_RESET
+    value <- value | B_PAUSE
+    return value
+
+def set_buttons_impl(sms: mutable void&?, buttons: u16, down: u8) -> void:
+    d: bool = down != 0.u8()
+    set_port_a(sms, (buttons & 255.u16()).u8(), d)
+    set_port_b(sms, (buttons >> 8.u16()).u8(), d)
+    return
+
+export fn joypad_poll(sms: mutable void&?, port: i32) -> void = poll_impl
+export fn joypad_read(sms: mutable void&?, port: i32) -> u8 = read_impl
+export fn SMS_set_buttons(sms: mutable void&?, buttons: u16, down: u8) -> void = set_buttons_impl

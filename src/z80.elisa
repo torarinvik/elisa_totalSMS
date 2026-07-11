@@ -1,0 +1,1972 @@
+# Elisa port of src/core/sms_z80.c — module #4 of the TotalSMS port (Z80 CPU).
+# ABI: bitfield-WIDENED SMS_Core layout (zig_src_patched/core/sms_types.h).
+# Verified offsets (C offsetof oracle): SMS_Core.cpu @ 1056, .scheduler @ 1024,
+# .frame_end @ 95880. Z80: cycles@0 PC@2 SP@4 IXL@6 IXH@7 IYL@8 IYH@9 I@10 R@11
+# main@12 alt@27 IFF1@42 IFF2@43 ei_delay@44 execution_mode@48, size 52.
+# RegSet (15 bytes): B C D E H L A @0..6, flags C N P B3 H B5 Z S @7..14 (u8 bools).
+#
+# HAZARD H1: all 8/16-bit ALU flags are computed from the UNTRUNCATED wide
+# intermediate (u32) and only then narrowed — never from wrapped u8 results.
+# calc_vflag_16 replicates the C bug exactly: it takes uint8_t params and masks
+# 0x8000, so it is ALWAYS false (ADC_hl/SBC_hl V flag).
+#
+# Trace hook: the C build calls sms_trace_instr() per instruction only under
+# -DSMS_TRACE. This object resolves the symbol via dlsym(RTLD_DEFAULT) at each
+# z80_run entry: present in the trace binary -> traced; absent in the parity
+# harness -> no-op. Behaviour is otherwise identical.
+
+const OFF_SCHEDULER: usize = 1024
+const OFF_CPU: usize = 1056
+const OFF_FRAME_END: usize = 95880
+
+const SCHED_ID_IRQ: u32 = 1
+const SCHED_ID_HALT: u32 = 2
+
+const MODE_RUNNING: i32 = 0
+const MODE_HALT: i32 = 1
+
+struct RegSet layout(c):
+    B: mutable u8
+    C: mutable u8
+    D: mutable u8
+    E: mutable u8
+    H: mutable u8
+    L: mutable u8
+    A: mutable u8
+    FC: mutable u8
+    FN: mutable u8
+    FP: mutable u8
+    FB3: mutable u8
+    FH: mutable u8
+    FB5: mutable u8
+    FZ: mutable u8
+    FS: mutable u8
+
+struct Z80 layout(c):
+    cycles: mutable u16
+    PC: mutable u16
+    SP: mutable u16
+    IXL: mutable u8
+    IXH: mutable u8
+    IYL: mutable u8
+    IYH: mutable u8
+    I: mutable u8
+    R: mutable u8
+    main: mutable RegSet
+    alt: mutable RegSet
+    IFF1: mutable u8
+    IFF2: mutable u8
+    ei_delay: mutable u8
+    pad0: mutable u8
+    pad1: mutable u8
+    pad2: mutable u8
+    execution_mode: mutable i32
+
+struct SchedulerEvent layout(c):
+    time: mutable i32
+
+struct Scheduler layout(c):
+    cycles: mutable i32
+    next_event_id: mutable u32
+    events: mutable usize
+    callbacks: mutable usize
+    max_events: mutable u32
+
+@callconv(c)
+extern SMS_read8(sms: mutable void&?, addr: u16) -> u8
+@callconv(c)
+extern SMS_write8(sms: mutable void&?, addr: u16, value: u8) -> void
+@callconv(c)
+extern SMS_read16(sms: mutable void&?, addr: u16) -> u16
+@callconv(c)
+extern SMS_write16(sms: mutable void&?, addr: u16, value: u16) -> void
+@callconv(c)
+extern SMS_read_io(sms: mutable void&?, addr: u8) -> u8
+@callconv(c)
+extern SMS_write_io(sms: mutable void&?, addr: u8, value: u8) -> void
+@callconv(c)
+extern SMS_parity8(value: u8) -> bool
+@callconv(c)
+extern vdp_has_interrupt(sms: mutable void&?) -> bool
+@callconv(c)
+extern scheduler_add(s: mutable Scheduler&, id: u32, event_time: i32, cb: void&?, user: mutable void&?) -> void
+@callconv(c)
+extern scheduler_fire(s: mutable Scheduler&) -> void
+@callconv(c)
+extern scheduler_advance_to_next_event(s: mutable Scheduler&) -> void
+@callconv(c)
+extern dlsym(handle: usize, symbol: cstr) -> usize
+
+const CYC_00: u8[256] = [
+    4, 10, 7, 6, 4, 4, 7, 4, 4, 11, 7, 6, 4, 4, 7, 4,
+    8, 10, 7, 6, 4, 4, 7, 4, 12, 11, 7, 6, 4, 4, 7, 4,
+    7, 10, 16, 6, 4, 4, 7, 4, 7, 11, 16, 6, 4, 4, 7, 4,
+    7, 10, 13, 6, 11, 11, 10, 4, 7, 11, 13, 6, 4, 4, 7, 4,
+    4, 4, 4, 4, 4, 4, 7, 4, 4, 4, 4, 4, 4, 4, 7, 4,
+    4, 4, 4, 4, 4, 4, 7, 4, 4, 4, 4, 4, 4, 4, 7, 4,
+    4, 4, 4, 4, 4, 4, 7, 4, 4, 4, 4, 4, 4, 4, 7, 4,
+    7, 7, 7, 7, 7, 7, 4, 7, 4, 4, 4, 4, 4, 4, 7, 4,
+    4, 4, 4, 4, 4, 4, 7, 4, 4, 4, 4, 4, 4, 4, 7, 4,
+    4, 4, 4, 4, 4, 4, 7, 4, 4, 4, 4, 4, 4, 4, 7, 4,
+    4, 4, 4, 4, 4, 4, 7, 4, 4, 4, 4, 4, 4, 4, 7, 4,
+    4, 4, 4, 4, 4, 4, 7, 4, 4, 4, 4, 4, 4, 4, 7, 4,
+    5, 10, 10, 10, 10, 11, 7, 11, 5, 10, 10, 0, 10, 17, 7, 11,
+    5, 10, 10, 11, 10, 11, 7, 11, 5, 4, 10, 11, 10, 0, 7, 11,
+    5, 10, 10, 19, 10, 11, 7, 11, 5, 4, 10, 4, 10, 0, 7, 11,
+    5, 10, 10, 4, 10, 11, 7, 11, 5, 6, 10, 4, 10, 0, 7, 11]
+
+const CYC_ED: u8[256] = [
+    8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8,
+    8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8,
+    8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8,
+    8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8,
+    12, 12, 15, 20, 8, 14, 8, 9, 12, 12, 15, 20, 8, 14, 8, 9,
+    12, 12, 15, 20, 8, 14, 8, 9, 12, 12, 15, 20, 8, 14, 8, 9,
+    12, 12, 15, 20, 8, 14, 8, 18, 12, 12, 15, 20, 8, 14, 8, 18,
+    12, 12, 15, 20, 8, 14, 8, 8, 12, 12, 15, 20, 8, 14, 8, 8,
+    8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8,
+    8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8,
+    16, 16, 16, 16, 8, 8, 8, 8, 16, 16, 16, 16, 8, 8, 8, 8,
+    16, 16, 16, 16, 8, 8, 8, 8, 16, 16, 16, 16, 8, 8, 8, 8,
+    8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8,
+    8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8,
+    8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8,
+    8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8]
+
+const CYC_DDFD: u8[256] = [
+    4, 4, 4, 4, 4, 4, 4, 4, 4, 15, 4, 4, 4, 4, 4, 4,
+    4, 4, 4, 4, 4, 4, 4, 4, 4, 15, 4, 4, 4, 4, 4, 4,
+    4, 14, 20, 10, 8, 8, 11, 4, 4, 15, 20, 10, 8, 8, 11, 4,
+    4, 4, 4, 4, 23, 23, 19, 4, 4, 15, 4, 4, 4, 4, 4, 4,
+    4, 4, 4, 4, 8, 8, 19, 4, 4, 4, 4, 4, 8, 8, 19, 4,
+    4, 4, 4, 4, 8, 8, 19, 4, 4, 4, 4, 4, 8, 8, 19, 4,
+    8, 8, 8, 8, 8, 8, 19, 8, 8, 8, 8, 8, 8, 8, 19, 8,
+    19, 19, 19, 19, 19, 19, 4, 19, 4, 4, 4, 4, 8, 8, 19, 4,
+    4, 4, 4, 4, 8, 8, 19, 4, 4, 4, 4, 4, 8, 8, 19, 4,
+    4, 4, 4, 4, 8, 8, 19, 4, 4, 4, 4, 4, 8, 8, 19, 4,
+    4, 4, 4, 4, 8, 8, 19, 4, 4, 4, 4, 4, 8, 8, 19, 4,
+    4, 4, 4, 4, 8, 8, 19, 4, 4, 4, 4, 4, 8, 8, 19, 4,
+    4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 0, 4, 4, 4, 4,
+    4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4,
+    4, 14, 4, 23, 4, 15, 4, 4, 4, 8, 4, 4, 4, 4, 4, 4,
+    4, 4, 4, 4, 4, 4, 4, 4, 4, 10, 4, 4, 4, 4, 4, 4]
+
+const CYC_CB: u8[256] = [
+    8, 8, 8, 8, 8, 8, 15, 8, 8, 8, 8, 8, 8, 8, 15, 8,
+    8, 8, 8, 8, 8, 8, 15, 8, 8, 8, 8, 8, 8, 8, 15, 8,
+    8, 8, 8, 8, 8, 8, 15, 8, 8, 8, 8, 8, 8, 8, 15, 8,
+    8, 8, 8, 8, 8, 8, 15, 8, 8, 8, 8, 8, 8, 8, 15, 8,
+    8, 8, 8, 8, 8, 8, 12, 8, 8, 8, 8, 8, 8, 8, 12, 8,
+    8, 8, 8, 8, 8, 8, 12, 8, 8, 8, 8, 8, 8, 8, 12, 8,
+    8, 8, 8, 8, 8, 8, 12, 8, 8, 8, 8, 8, 8, 8, 12, 8,
+    8, 8, 8, 8, 8, 8, 12, 8, 8, 8, 8, 8, 8, 8, 12, 8,
+    8, 8, 8, 8, 8, 8, 15, 8, 8, 8, 8, 8, 8, 8, 15, 8,
+    8, 8, 8, 8, 8, 8, 15, 8, 8, 8, 8, 8, 8, 8, 15, 8,
+    8, 8, 8, 8, 8, 8, 15, 8, 8, 8, 8, 8, 8, 8, 15, 8,
+    8, 8, 8, 8, 8, 8, 15, 8, 8, 8, 8, 8, 8, 8, 15, 8,
+    8, 8, 8, 8, 8, 8, 15, 8, 8, 8, 8, 8, 8, 8, 15, 8,
+    8, 8, 8, 8, 8, 8, 15, 8, 8, 8, 8, 8, 8, 8, 15, 8,
+    8, 8, 8, 8, 8, 8, 15, 8, 8, 8, 8, 8, 8, 8, 15, 8,
+    8, 8, 8, 8, 8, 8, 15, 8, 8, 8, 8, 8, 8, 8, 15, 8]
+
+# ---------- struct access helpers ----------
+
+def cpu_of(sms: mutable void&?) -> mutable Z80&:
+    can Unsafe.PointerCast:
+        return (sms.cast[usize] + OFF_CPU).cast[mutable Z80&]
+
+def sched_of(sms: mutable void&?) -> mutable Scheduler&:
+    can Unsafe.PointerCast:
+        return (sms.cast[usize] + OFF_SCHEDULER).cast[mutable Scheduler&]
+
+def frame_end_of(sms: mutable void&?) -> u8:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex:
+        r: mutable u8& = (sms.cast[usize] + OFF_FRAME_END).cast[mutable u8&]
+        return r[0.usize()]
+
+def b2u8(c: bool) -> u8:
+    if c:
+        return 1.u8()
+    return 0.u8()
+
+def bit3(v: u32) -> u8:
+    return b2u8((v & 8.u32()) != 0.u32())
+
+def bit5(v: u32) -> u8:
+    return b2u8((v & 32.u32()) != 0.u32())
+
+def bit1(v: u32) -> u8:
+    return b2u8((v & 2.u32()) != 0.u32())
+
+# ---------- F register assembly ----------
+
+def f_get(r: mutable RegSet&) -> u8:
+    v: u32 = (r.FS.u32() << 7) | (r.FZ.u32() << 6) | (r.FB5.u32() << 5) | (r.FH.u32() << 4) | (r.FB3.u32() << 3) | (r.FP.u32() << 2) | (r.FN.u32() << 1) | r.FC.u32()
+    return v.u8()
+
+def f_set(r: mutable RegSet&, v: u8) -> void:
+    r.FS <- b2u8((v & 0x80) != 0.u8())
+    r.FZ <- b2u8((v & 0x40) != 0.u8())
+    r.FB5 <- b2u8((v & 0x20) != 0.u8())
+    r.FH <- b2u8((v & 0x10) != 0.u8())
+    r.FB3 <- b2u8((v & 0x08) != 0.u8())
+    r.FP <- b2u8((v & 0x04) != 0.u8())
+    r.FN <- b2u8((v & 0x02) != 0.u8())
+    r.FC <- b2u8((v & 0x01) != 0.u8())
+    return
+
+# ---------- register pairs ----------
+
+def get_bc(cpu: mutable Z80&) -> u16:
+    return ((cpu.main.B.u32() << 8) | cpu.main.C.u32()).u16()
+
+def get_de(cpu: mutable Z80&) -> u16:
+    return ((cpu.main.D.u32() << 8) | cpu.main.E.u32()).u16()
+
+def get_hl(cpu: mutable Z80&) -> u16:
+    return ((cpu.main.H.u32() << 8) | cpu.main.L.u32()).u16()
+
+def get_af(cpu: mutable Z80&) -> u16:
+    return ((cpu.main.A.u32() << 8) | f_get(cpu.main).u32()).u16()
+
+def set_bc(cpu: mutable Z80&, v: u16) -> void:
+    cpu.main.B <- ((v.u32() >> 8) & 0xFF).u8()
+    cpu.main.C <- (v.u32() & 0xFF).u8()
+    return
+
+def set_de(cpu: mutable Z80&, v: u16) -> void:
+    cpu.main.D <- ((v.u32() >> 8) & 0xFF).u8()
+    cpu.main.E <- (v.u32() & 0xFF).u8()
+    return
+
+def set_hl(cpu: mutable Z80&, v: u16) -> void:
+    cpu.main.H <- ((v.u32() >> 8) & 0xFF).u8()
+    cpu.main.L <- (v.u32() & 0xFF).u8()
+    return
+
+def set_af(cpu: mutable Z80&, v: u16) -> void:
+    cpu.main.A <- ((v.u32() >> 8) & 0xFF).u8()
+    f_set(cpu.main, (v.u32() & 0xFF).u8())
+    return
+
+def get_bc_alt(cpu: mutable Z80&) -> u16:
+    return ((cpu.alt.B.u32() << 8) | cpu.alt.C.u32()).u16()
+
+def get_de_alt(cpu: mutable Z80&) -> u16:
+    return ((cpu.alt.D.u32() << 8) | cpu.alt.E.u32()).u16()
+
+def get_hl_alt(cpu: mutable Z80&) -> u16:
+    return ((cpu.alt.H.u32() << 8) | cpu.alt.L.u32()).u16()
+
+def get_af_alt(cpu: mutable Z80&) -> u16:
+    return ((cpu.alt.A.u32() << 8) | f_get(cpu.alt).u32()).u16()
+
+def set_bc_alt(cpu: mutable Z80&, v: u16) -> void:
+    cpu.alt.B <- ((v.u32() >> 8) & 0xFF).u8()
+    cpu.alt.C <- (v.u32() & 0xFF).u8()
+    return
+
+def set_de_alt(cpu: mutable Z80&, v: u16) -> void:
+    cpu.alt.D <- ((v.u32() >> 8) & 0xFF).u8()
+    cpu.alt.E <- (v.u32() & 0xFF).u8()
+    return
+
+def set_hl_alt(cpu: mutable Z80&, v: u16) -> void:
+    cpu.alt.H <- ((v.u32() >> 8) & 0xFF).u8()
+    cpu.alt.L <- (v.u32() & 0xFF).u8()
+    return
+
+def set_af_alt(cpu: mutable Z80&, v: u16) -> void:
+    cpu.alt.A <- ((v.u32() >> 8) & 0xFF).u8()
+    f_set(cpu.alt, (v.u32() & 0xFF).u8())
+    return
+
+# ---------- r8/r16 access by index ----------
+
+def get_r8(sms: mutable void&?, idx: u8) -> u8:
+    can Unsafe.PointerCast:
+        cpu: mutable Z80& = cpu_of(sms)
+        match idx & 0x7:
+            0x0:
+                return cpu.main.B
+            0x1:
+                return cpu.main.C
+            0x2:
+                return cpu.main.D
+            0x3:
+                return cpu.main.E
+            0x4:
+                return cpu.main.H
+            0x5:
+                return cpu.main.L
+            0x6:
+                return SMS_read8(sms, get_hl(cpu))
+            _:
+                return cpu.main.A
+
+def set_r8(sms: mutable void&?, value: u8, idx: u8) -> void:
+    can Unsafe.PointerCast:
+        cpu: mutable Z80& = cpu_of(sms)
+        match idx & 0x7:
+            0x0:
+                cpu.main.B <- value
+            0x1:
+                cpu.main.C <- value
+            0x2:
+                cpu.main.D <- value
+            0x3:
+                cpu.main.E <- value
+            0x4:
+                cpu.main.H <- value
+            0x5:
+                cpu.main.L <- value
+            0x6:
+                SMS_write8(sms, get_hl(cpu), value)
+            _:
+                cpu.main.A <- value
+    return
+
+def get_r16(sms: mutable void&?, idx: u8) -> u16:
+    can Unsafe.PointerCast:
+        cpu: mutable Z80& = cpu_of(sms)
+        match idx & 0x3:
+            0x0:
+                return get_bc(cpu)
+            0x1:
+                return get_de(cpu)
+            0x2:
+                return get_hl(cpu)
+            _:
+                return cpu.SP
+
+def set_r16(sms: mutable void&?, value: u16, idx: u8) -> void:
+    can Unsafe.PointerCast:
+        cpu: mutable Z80& = cpu_of(sms)
+        match idx & 0x3:
+            0x0:
+                set_bc(cpu, value)
+            0x1:
+                set_de(cpu, value)
+            0x2:
+                set_hl(cpu, value)
+            _:
+                cpu.SP <- value
+    return
+
+# ---------- ALU (H1: wide intermediates) ----------
+
+def calc_vflag_8(a: u8, bb: u8, r: u8) -> u8:
+    return b2u8(((a & 0x80) == (bb & 0x80)) and ((a & 0x80) != (r & 0x80)))
+
+def alu_add(sms: mutable void&?, value: u16) -> void:
+    can Unsafe.PointerCast:
+        cpu: mutable Z80& = cpu_of(sms)
+        a: u32 = cpu.main.A.u32()
+        v: u32 = value.u32()
+        wide: u32 = a + v
+        result: u8 = (wide & 0xFF).u8()
+        cpu.main.FC <- b2u8(wide > 0xFF.u32())
+        cpu.main.FN <- 0.u8()
+        cpu.main.FP <- calc_vflag_8(a.u8(), (v & 0xFF).u8(), result)
+        cpu.main.FH <- b2u8(((a & 0xF) + (v & 0xF)) > 0xF.u32())
+        cpu.main.FB3 <- bit3(result.u32())
+        cpu.main.FB5 <- bit5(result.u32())
+        cpu.main.FZ <- b2u8(result == 0.u8())
+        cpu.main.FS <- (result.u32() >> 7).u8()
+        cpu.main.A <- result
+    return
+
+def alu_sub(sms: mutable void&?, value: u16) -> void:
+    can Unsafe.PointerCast:
+        cpu: mutable Z80& = cpu_of(sms)
+        a: u32 = cpu.main.A.u32()
+        v: u32 = value.u32()
+        result: u8 = ((a - v) & 0xFF).u8()
+        neg: u8 = ((0.u32() - v) & 0xFF).u8()
+        cpu.main.FC <- b2u8(v > a)
+        cpu.main.FN <- 1.u8()
+        cpu.main.FP <- calc_vflag_8(a.u8(), neg, result)
+        cpu.main.FH <- b2u8((a & 0xF) < (v & 0xF))
+        cpu.main.FB3 <- bit3(result.u32())
+        cpu.main.FB5 <- bit5(result.u32())
+        cpu.main.FZ <- b2u8(result == 0.u8())
+        cpu.main.FS <- (result.u32() >> 7).u8()
+        cpu.main.A <- result
+    return
+
+def alu_and(sms: mutable void&?, value: u8) -> void:
+    can Unsafe.PointerCast:
+        cpu: mutable Z80& = cpu_of(sms)
+        result: u8 = cpu.main.A & value
+        cpu.main.FC <- 0.u8()
+        cpu.main.FN <- 0.u8()
+        cpu.main.FP <- b2u8(SMS_parity8(result))
+        cpu.main.FH <- 1.u8()
+        cpu.main.FB3 <- bit3(result.u32())
+        cpu.main.FB5 <- bit5(result.u32())
+        cpu.main.FZ <- b2u8(result == 0.u8())
+        cpu.main.FS <- (result.u32() >> 7).u8()
+        cpu.main.A <- result
+    return
+
+def alu_xor(sms: mutable void&?, value: u8) -> void:
+    can Unsafe.PointerCast:
+        cpu: mutable Z80& = cpu_of(sms)
+        result: u8 = cpu.main.A ^ value
+        cpu.main.FC <- 0.u8()
+        cpu.main.FN <- 0.u8()
+        cpu.main.FP <- b2u8(SMS_parity8(result))
+        cpu.main.FH <- 0.u8()
+        cpu.main.FB3 <- bit3(result.u32())
+        cpu.main.FB5 <- bit5(result.u32())
+        cpu.main.FZ <- b2u8(result == 0.u8())
+        cpu.main.FS <- (result.u32() >> 7).u8()
+        cpu.main.A <- result
+    return
+
+def alu_or(sms: mutable void&?, value: u8) -> void:
+    can Unsafe.PointerCast:
+        cpu: mutable Z80& = cpu_of(sms)
+        result: u8 = cpu.main.A | value
+        cpu.main.FC <- 0.u8()
+        cpu.main.FN <- 0.u8()
+        cpu.main.FP <- b2u8(SMS_parity8(result))
+        cpu.main.FH <- 0.u8()
+        cpu.main.FB3 <- bit3(result.u32())
+        cpu.main.FB5 <- bit5(result.u32())
+        cpu.main.FZ <- b2u8(result == 0.u8())
+        cpu.main.FS <- (result.u32() >> 7).u8()
+        cpu.main.A <- result
+    return
+
+def alu_cp(sms: mutable void&?, value: u8) -> void:
+    can Unsafe.PointerCast:
+        cpu: mutable Z80& = cpu_of(sms)
+        a: u32 = cpu.main.A.u32()
+        v: u32 = value.u32()
+        result: u8 = ((a - v) & 0xFF).u8()
+        neg: u8 = ((0.u32() - v) & 0xFF).u8()
+        cpu.main.FC <- b2u8(v > a)
+        cpu.main.FN <- 1.u8()
+        cpu.main.FP <- calc_vflag_8(a.u8(), neg, result)
+        cpu.main.FH <- b2u8((a & 0xF) < (v & 0xF))
+        cpu.main.FB3 <- bit3(v)
+        cpu.main.FB5 <- bit5(v)
+        cpu.main.FZ <- b2u8(result == 0.u8())
+        cpu.main.FS <- (result.u32() >> 7).u8()
+    return
+
+def alu_adc(sms: mutable void&?, value: u8) -> void:
+    can Unsafe.PointerCast:
+        cpu: mutable Z80& = cpu_of(sms)
+        alu_add(sms, (value.u32() + cpu.main.FC.u32()).u16())
+    return
+
+def alu_sbc(sms: mutable void&?, value: u8) -> void:
+    can Unsafe.PointerCast:
+        cpu: mutable Z80& = cpu_of(sms)
+        alu_sub(sms, (value.u32() + cpu.main.FC.u32()).u16())
+    return
+
+def op_neg(sms: mutable void&?) -> void:
+    can Unsafe.PointerCast:
+        cpu: mutable Z80& = cpu_of(sms)
+        alu_sub(sms, (cpu.main.A.u32() * 2.u32()).u16())
+    return
+
+def add_dd_16(sms: mutable void&?, a: u16, bv: u16) -> u16:
+    can Unsafe.PointerCast:
+        cpu: mutable Z80& = cpu_of(sms)
+        wide: u32 = a.u32() + bv.u32()
+        result: u16 = (wide & 0xFFFF).u16()
+        cpu.main.FC <- b2u8(wide > 0xFFFF.u32())
+        cpu.main.FN <- 0.u8()
+        cpu.main.FH <- b2u8(((a.u32() & 0xFFF) + (bv.u32() & 0xFFF)) > 0xFFF.u32())
+        cpu.main.FB3 <- bit3(result.u32() >> 8)
+        cpu.main.FB5 <- bit5(result.u32() >> 8)
+        return result
+
+def adc_hl(sms: mutable void&?, value_in: u32) -> void:
+    can Unsafe.PointerCast:
+        cpu: mutable Z80& = cpu_of(sms)
+        value: u32 = value_in + cpu.main.FC.u32()
+        hl: u32 = get_hl(cpu).u32()
+        result: u16 = ((hl + value) & 0xFFFF).u16()
+        cpu.main.FC <- b2u8((value + hl) > 0xFFFF.u32())
+        cpu.main.FN <- 0.u8()
+        # calc_vflag_16 quirk: uint8_t params masked with 0x8000 -> always false
+        cpu.main.FP <- 0.u8()
+        cpu.main.FH <- b2u8(((hl & 0xFFF) + (value & 0xFFF)) > 0xFFF.u32())
+        cpu.main.FB3 <- bit3(result.u32() >> 8)
+        cpu.main.FB5 <- bit5(result.u32() >> 8)
+        cpu.main.FZ <- b2u8(result == 0.u16())
+        cpu.main.FS <- (result.u32() >> 15).u8()
+        set_hl(cpu, result)
+    return
+
+def sbc_hl(sms: mutable void&?, value_in: u32) -> void:
+    can Unsafe.PointerCast:
+        cpu: mutable Z80& = cpu_of(sms)
+        value: u32 = value_in + cpu.main.FC.u32()
+        hl: u32 = get_hl(cpu).u32()
+        result: u16 = ((hl - value) & 0xFFFF).u16()
+        cpu.main.FC <- b2u8(value > hl)
+        cpu.main.FN <- 1.u8()
+        # calc_vflag_16 quirk: always false
+        cpu.main.FP <- 0.u8()
+        cpu.main.FH <- b2u8((hl & 0xFFF) < (value & 0xFFF))
+        cpu.main.FB3 <- bit3(result.u32() >> 8)
+        cpu.main.FB5 <- bit5(result.u32() >> 8)
+        cpu.main.FZ <- b2u8(result == 0.u16())
+        cpu.main.FS <- (result.u32() >> 15).u8()
+        set_hl(cpu, result)
+    return
+
+# ---------- stack ----------
+
+def op_push(sms: mutable void&?, value: u16) -> void:
+    can Unsafe.PointerCast:
+        cpu: mutable Z80& = cpu_of(sms)
+        cpu.SP <- cpu.SP - 1.u16()
+        SMS_write8(sms, cpu.SP, ((value.u32() >> 8) & 0xFF).u8())
+        cpu.SP <- cpu.SP - 1.u16()
+        SMS_write8(sms, cpu.SP, (value.u32() & 0xFF).u8())
+    return
+
+def op_pop(sms: mutable void&?) -> u16:
+    can Unsafe.PointerCast:
+        cpu: mutable Z80& = cpu_of(sms)
+        result: u16 = SMS_read16(sms, cpu.SP)
+        cpu.SP <- cpu.SP + 2.u16()
+        return result
+
+# ---------- inc/dec 8 ----------
+
+def alu_inc8(sms: mutable void&?, value: u8) -> u8:
+    can Unsafe.PointerCast:
+        cpu: mutable Z80& = cpu_of(sms)
+        result: u8 = value + 1.u8()
+        cpu.main.FN <- 0.u8()
+        cpu.main.FP <- b2u8(value == 0x7F.u8())
+        cpu.main.FH <- b2u8((value & 0xF.u8()) == 0xF.u8())
+        cpu.main.FB3 <- bit3(result.u32())
+        cpu.main.FB5 <- bit5(result.u32())
+        cpu.main.FZ <- b2u8(result == 0.u8())
+        cpu.main.FS <- (result.u32() >> 7).u8()
+        return result
+
+def alu_dec8(sms: mutable void&?, value: u8) -> u8:
+    can Unsafe.PointerCast:
+        cpu: mutable Z80& = cpu_of(sms)
+        result: u8 = value - 1.u8()
+        cpu.main.FN <- 1.u8()
+        cpu.main.FP <- b2u8(value == 0x80.u8())
+        cpu.main.FH <- b2u8((value & 0xF.u8()) == 0.u8())
+        cpu.main.FB3 <- bit3(result.u32())
+        cpu.main.FB5 <- bit5(result.u32())
+        cpu.main.FZ <- b2u8(result == 0.u8())
+        cpu.main.FS <- (result.u32() >> 7).u8()
+        return result
+
+# ---------- shifts / rotates ----------
+
+def shift_left_flags(sms: mutable void&?, result: u8, value: u8) -> void:
+    can Unsafe.PointerCast:
+        cpu: mutable Z80& = cpu_of(sms)
+        cpu.main.FC <- (value.u32() >> 7).u8()
+        cpu.main.FN <- 0.u8()
+        cpu.main.FP <- b2u8(SMS_parity8(result))
+        cpu.main.FH <- 0.u8()
+        cpu.main.FB3 <- bit3(result.u32())
+        cpu.main.FB5 <- bit5(result.u32())
+        cpu.main.FZ <- b2u8(result == 0.u8())
+        cpu.main.FS <- (result.u32() >> 7).u8()
+    return
+
+def shift_right_flags(sms: mutable void&?, result: u8, value: u8) -> void:
+    can Unsafe.PointerCast:
+        cpu: mutable Z80& = cpu_of(sms)
+        cpu.main.FC <- value & 0x1.u8()
+        cpu.main.FN <- 0.u8()
+        cpu.main.FP <- b2u8(SMS_parity8(result))
+        cpu.main.FH <- 0.u8()
+        cpu.main.FB3 <- bit3(result.u32())
+        cpu.main.FB5 <- bit5(result.u32())
+        cpu.main.FZ <- b2u8(result == 0.u8())
+        cpu.main.FS <- (result.u32() >> 7).u8()
+    return
+
+def rl_base(sms: mutable void&?, value: u8, carry: u8) -> u8:
+    can Unsafe.PointerCast:
+        result: u8 = (((value.u32() << 1) | carry.u32()) & 0xFF).u8()
+        shift_left_flags(sms, result, value)
+        return result
+
+def rr_base(sms: mutable void&?, value: u8, carry: u8) -> u8:
+    can Unsafe.PointerCast:
+        result: u8 = (((value.u32() >> 1) | (carry.u32() << 7)) & 0xFF).u8()
+        shift_right_flags(sms, result, value)
+        return result
+
+def op_rla(sms: mutable void&?) -> void:
+    can Unsafe.PointerCast:
+        cpu: mutable Z80& = cpu_of(sms)
+        p: u8 = cpu.main.FP
+        z: u8 = cpu.main.FZ
+        s: u8 = cpu.main.FS
+        cpu.main.A <- rl_base(sms, cpu.main.A, cpu.main.FC)
+        cpu.main.FP <- p
+        cpu.main.FZ <- z
+        cpu.main.FS <- s
+    return
+
+def op_rra(sms: mutable void&?) -> void:
+    can Unsafe.PointerCast:
+        cpu: mutable Z80& = cpu_of(sms)
+        p: u8 = cpu.main.FP
+        z: u8 = cpu.main.FZ
+        s: u8 = cpu.main.FS
+        cpu.main.A <- rr_base(sms, cpu.main.A, cpu.main.FC)
+        cpu.main.FP <- p
+        cpu.main.FZ <- z
+        cpu.main.FS <- s
+    return
+
+def op_rlca(sms: mutable void&?) -> void:
+    can Unsafe.PointerCast:
+        cpu: mutable Z80& = cpu_of(sms)
+        p: u8 = cpu.main.FP
+        z: u8 = cpu.main.FZ
+        s: u8 = cpu.main.FS
+        cpu.main.A <- rl_base(sms, cpu.main.A, (cpu.main.A.u32() >> 7).u8())
+        cpu.main.FP <- p
+        cpu.main.FZ <- z
+        cpu.main.FS <- s
+    return
+
+def op_rrca(sms: mutable void&?) -> void:
+    can Unsafe.PointerCast:
+        cpu: mutable Z80& = cpu_of(sms)
+        p: u8 = cpu.main.FP
+        z: u8 = cpu.main.FZ
+        s: u8 = cpu.main.FS
+        cpu.main.A <- rr_base(sms, cpu.main.A, cpu.main.A & 1.u8())
+        cpu.main.FP <- p
+        cpu.main.FZ <- z
+        cpu.main.FS <- s
+    return
+
+def cb_rl(sms: mutable void&?, value: u8) -> u8:
+    can Unsafe.PointerCast:
+        cpu: mutable Z80& = cpu_of(sms)
+        return rl_base(sms, value, cpu.main.FC)
+
+def cb_rlc(sms: mutable void&?, value: u8) -> u8:
+    can Unsafe.PointerCast:
+        return rl_base(sms, value, (value.u32() >> 7).u8())
+
+def cb_rr(sms: mutable void&?, value: u8) -> u8:
+    can Unsafe.PointerCast:
+        cpu: mutable Z80& = cpu_of(sms)
+        return rr_base(sms, value, cpu.main.FC)
+
+def cb_rrc(sms: mutable void&?, value: u8) -> u8:
+    return rr_base(sms, value, value & 1.u8())
+
+def cb_sla(sms: mutable void&?, value: u8) -> u8:
+    result: u8 = ((value.u32() << 1) & 0xFF).u8()
+    shift_left_flags(sms, result, value)
+    return result
+
+def cb_sra(sms: mutable void&?, value: u8) -> u8:
+    result: u8 = (((value.u32() >> 1) | (value.u32() & 0x80)) & 0xFF).u8()
+    shift_right_flags(sms, result, value)
+    return result
+
+def cb_sll(sms: mutable void&?, value: u8) -> u8:
+    # undocumented: shifts in a 1
+    result: u8 = (((value.u32() << 1) | 0x1.u32()) & 0xFF).u8()
+    shift_left_flags(sms, result, value)
+    return result
+
+def cb_srl(sms: mutable void&?, value: u8) -> u8:
+    result: u8 = (value.u32() >> 1).u8()
+    shift_right_flags(sms, result, value)
+    return result
+
+def cb_bit(sms: mutable void&?, value: u8, bitmask: u8) -> void:
+    can Unsafe.PointerCast:
+        cpu: mutable Z80& = cpu_of(sms)
+        result: u8 = value & bitmask
+        cpu.main.FN <- 0.u8()
+        cpu.main.FP <- b2u8(result == 0.u8())
+        cpu.main.FH <- 1.u8()
+        cpu.main.FB3 <- bit3(value.u32())
+        cpu.main.FB5 <- bit5(value.u32())
+        cpu.main.FZ <- b2u8(result == 0.u8())
+        cpu.main.FS <- (result.u32() >> 7).u8()
+    return
+
+# ---------- IO ----------
+
+def op_in(sms: mutable void&?) -> u8:
+    can Unsafe.PointerCast:
+        cpu: mutable Z80& = cpu_of(sms)
+        result: u8 = SMS_read_io(sms, cpu.main.C)
+        cpu.main.FN <- 0.u8()
+        cpu.main.FP <- b2u8(SMS_parity8(result))
+        cpu.main.FH <- 0.u8()
+        return result
+
+def op_out(sms: mutable void&?, value: u8) -> void:
+    can Unsafe.PointerCast:
+        cpu: mutable Z80& = cpu_of(sms)
+        SMS_write_io(sms, cpu.main.C, value)
+    return
+
+# ---------- control flow ----------
+
+def op_rst(sms: mutable void&?, value: u16) -> void:
+    can Unsafe.PointerCast:
+        cpu: mutable Z80& = cpu_of(sms)
+        op_push(sms, cpu.PC)
+        cpu.PC <- value
+    return
+
+def op_call(sms: mutable void&?) -> void:
+    can Unsafe.PointerCast:
+        cpu: mutable Z80& = cpu_of(sms)
+        value: u16 = SMS_read16(sms, cpu.PC)
+        op_push(sms, cpu.PC + 2.u16())
+        cpu.PC <- value
+    return
+
+def op_call_cc(sms: mutable void&?, cond: bool) -> void:
+    can Unsafe.PointerCast:
+        cpu: mutable Z80& = cpu_of(sms)
+        if cond:
+            op_call(sms)
+            cpu.cycles <- cpu.cycles + 7.u16()
+        else:
+            cpu.PC <- cpu.PC + 2.u16()
+    return
+
+def op_ret(sms: mutable void&?) -> void:
+    can Unsafe.PointerCast:
+        cpu: mutable Z80& = cpu_of(sms)
+        cpu.PC <- op_pop(sms)
+    return
+
+def op_ret_cc(sms: mutable void&?, cond: bool) -> void:
+    can Unsafe.PointerCast:
+        cpu: mutable Z80& = cpu_of(sms)
+        if cond:
+            op_ret(sms)
+            cpu.cycles <- cpu.cycles + 6.u16()
+    return
+
+def op_retn(sms: mutable void&?) -> void:
+    can Unsafe.PointerCast:
+        cpu: mutable Z80& = cpu_of(sms)
+        cpu.PC <- op_pop(sms)
+        cpu.IFF1 <- cpu.IFF2
+    return
+
+def sext16(d: u8) -> u32:
+    if (d & 0x80.u8()) != 0.u8():
+        return d.u32() | 0xFF00.u32()
+    return d.u32()
+
+def op_jr(sms: mutable void&?) -> void:
+    can Unsafe.PointerCast:
+        cpu: mutable Z80& = cpu_of(sms)
+        d: u8 = SMS_read8(sms, cpu.PC)
+        cpu.PC <- ((cpu.PC.u32() + sext16(d) + 1.u32()) & 0xFFFF).u16()
+    return
+
+def op_djnz(sms: mutable void&?) -> void:
+    can Unsafe.PointerCast:
+        cpu: mutable Z80& = cpu_of(sms)
+        cpu.main.B <- cpu.main.B - 1.u8()
+        if cpu.main.B != 0.u8():
+            op_jr(sms)
+            cpu.cycles <- cpu.cycles + 5.u16()
+        else:
+            cpu.PC <- cpu.PC + 1.u16()
+    return
+
+def op_jr_cc(sms: mutable void&?, cond: bool) -> void:
+    can Unsafe.PointerCast:
+        cpu: mutable Z80& = cpu_of(sms)
+        if cond:
+            op_jr(sms)
+            cpu.cycles <- cpu.cycles + 5.u16()
+        else:
+            cpu.PC <- cpu.PC + 1.u16()
+    return
+
+def op_jp(sms: mutable void&?) -> void:
+    can Unsafe.PointerCast:
+        cpu: mutable Z80& = cpu_of(sms)
+        cpu.PC <- SMS_read16(sms, cpu.PC)
+    return
+
+def op_jp_cc(sms: mutable void&?, cond: bool) -> void:
+    can Unsafe.PointerCast:
+        cpu: mutable Z80& = cpu_of(sms)
+        if cond:
+            op_jp(sms)
+        else:
+            cpu.PC <- cpu.PC + 2.u16()
+    return
+
+def op_ei(sms: mutable void&?) -> void:
+    can Unsafe.PointerCast:
+        cpu: mutable Z80& = cpu_of(sms)
+        cpu.ei_delay <- 1.u8()
+        check_for_irq_impl(sms)
+    return
+
+def op_di(sms: mutable void&?) -> void:
+    can Unsafe.PointerCast:
+        cpu: mutable Z80& = cpu_of(sms)
+        cpu.ei_delay <- 0.u8()
+        cpu.IFF1 <- 0.u8()
+        cpu.IFF2 <- 0.u8()
+    return
+
+# ---------- misc ops ----------
+
+def op_ex_af_af(sms: mutable void&?) -> void:
+    can Unsafe.PointerCast:
+        cpu: mutable Z80& = cpu_of(sms)
+        temp: u16 = get_af_alt(cpu)
+        set_af_alt(cpu, get_af(cpu))
+        set_af(cpu, temp)
+    return
+
+def op_exx(sms: mutable void&?) -> void:
+    can Unsafe.PointerCast:
+        cpu: mutable Z80& = cpu_of(sms)
+        t1: u16 = get_bc_alt(cpu)
+        set_bc_alt(cpu, get_bc(cpu))
+        set_bc(cpu, t1)
+        t2: u16 = get_de_alt(cpu)
+        set_de_alt(cpu, get_de(cpu))
+        set_de(cpu, t2)
+        t3: u16 = get_hl_alt(cpu)
+        set_hl_alt(cpu, get_hl(cpu))
+        set_hl(cpu, t3)
+    return
+
+def op_ex_de_hl(sms: mutable void&?) -> void:
+    can Unsafe.PointerCast:
+        cpu: mutable Z80& = cpu_of(sms)
+        temp: u16 = get_de(cpu)
+        set_de(cpu, get_hl(cpu))
+        set_hl(cpu, temp)
+    return
+
+def op_ex_sp_hl(sms: mutable void&?) -> void:
+    can Unsafe.PointerCast:
+        cpu: mutable Z80& = cpu_of(sms)
+        value: u16 = SMS_read16(sms, cpu.SP)
+        SMS_write16(sms, cpu.SP, get_hl(cpu))
+        set_hl(cpu, value)
+    return
+
+def cpi_cpd(sms: mutable void&?, increment: i32) -> void:
+    can Unsafe.PointerCast:
+        cpu: mutable Z80& = cpu_of(sms)
+        hl: mutable u16 = get_hl(cpu)
+        bc: mutable u16 = get_bc(cpu)
+        value: u8 = SMS_read8(sms, hl)
+        result: u8 = cpu.main.A - value
+        if increment > 0:
+            hl <- hl + 1.u16()
+        else:
+            hl <- hl - 1.u16()
+        bc <- bc - 1.u16()
+        cpu.main.FN <- 1.u8()
+        cpu.main.FH <- b2u8((cpu.main.A & 0xF.u8()) < (value & 0xF.u8()))
+        cpu.main.FZ <- b2u8(result == 0.u8())
+        cpu.main.FS <- (result.u32() >> 7).u8()
+        cpu.main.FP <- b2u8(bc != 0.u16())
+        b35: u8 = cpu.main.A - value - cpu.main.FH
+        cpu.main.FB3 <- bit3(b35.u32())
+        cpu.main.FB5 <- bit1(b35.u32())
+        set_bc(cpu, bc)
+        set_hl(cpu, hl)
+    return
+
+def op_cpir_cpdr_tail(sms: mutable void&?) -> void:
+    can Unsafe.PointerCast:
+        cpu: mutable Z80& = cpu_of(sms)
+        if get_bc(cpu) != 0.u16() and cpu.main.FZ == 0.u8():
+            cpu.PC <- cpu.PC - 2.u16()
+            cpu.cycles <- cpu.cycles + 5.u16()
+    return
+
+def ldi_ldd(sms: mutable void&?, increment: i32) -> void:
+    can Unsafe.PointerCast:
+        cpu: mutable Z80& = cpu_of(sms)
+        hl: mutable u16 = get_hl(cpu)
+        de: mutable u16 = get_de(cpu)
+        bc: mutable u16 = get_bc(cpu)
+        value: u8 = SMS_read8(sms, hl)
+        SMS_write8(sms, de, value)
+        if increment > 0:
+            hl <- hl + 1.u16()
+            de <- de + 1.u16()
+        else:
+            hl <- hl - 1.u16()
+            de <- de - 1.u16()
+        bc <- bc - 1.u16()
+        cpu.main.FH <- 0.u8()
+        cpu.main.FP <- b2u8(bc != 0.u16())
+        cpu.main.FN <- 0.u8()
+        av: u32 = cpu.main.A.u32() + value.u32()
+        cpu.main.FB3 <- bit3(av)
+        cpu.main.FB5 <- bit1(av)
+        set_bc(cpu, bc)
+        set_de(cpu, de)
+        set_hl(cpu, hl)
+    return
+
+def op_ldir_lddr_tail(sms: mutable void&?) -> void:
+    can Unsafe.PointerCast:
+        cpu: mutable Z80& = cpu_of(sms)
+        if get_bc(cpu) != 0.u16():
+            cpu.PC <- cpu.PC - 2.u16()
+            cpu.cycles <- cpu.cycles + 5.u16()
+    return
+
+def ini_ind(sms: mutable void&?, increment: i32) -> void:
+    can Unsafe.PointerCast:
+        cpu: mutable Z80& = cpu_of(sms)
+        hl: mutable u16 = get_hl(cpu)
+        value: u8 = SMS_read_io(sms, cpu.main.C)
+        SMS_write8(sms, hl, value)
+        if increment > 0:
+            hl <- hl + 1.u16()
+        else:
+            hl <- hl - 1.u16()
+        cpu.main.B <- cpu.main.B - 1.u8()
+        cpu.main.FZ <- b2u8(cpu.main.B == 0.u8())
+        cpu.main.FN <- 1.u8()
+        set_hl(cpu, hl)
+    return
+
+def outi_outd(sms: mutable void&?, increment: i32) -> void:
+    can Unsafe.PointerCast:
+        cpu: mutable Z80& = cpu_of(sms)
+        hl: mutable u16 = get_hl(cpu)
+        value: u8 = SMS_read8(sms, hl)
+        SMS_write_io(sms, cpu.main.C, value)
+        if increment > 0:
+            hl <- hl + 1.u16()
+        else:
+            hl <- hl - 1.u16()
+        cpu.main.B <- cpu.main.B - 1.u8()
+        cpu.main.FZ <- b2u8(cpu.main.B == 0.u8())
+        cpu.main.FN <- 1.u8()
+        set_hl(cpu, hl)
+    return
+
+def op_b_repeat_tail(sms: mutable void&?) -> void:
+    can Unsafe.PointerCast:
+        cpu: mutable Z80& = cpu_of(sms)
+        if cpu.main.B != 0.u8():
+            cpu.PC <- cpu.PC - 2.u16()
+            cpu.cycles <- cpu.cycles + 5.u16()
+    return
+
+def op_halt(sms: mutable void&?) -> void:
+    can Unsafe.PointerCast, Unsafe.StaleRef:
+        cpu: mutable Z80& = cpu_of(sms)
+        cpu.execution_mode <- MODE_HALT
+        scheduler_add(sched_of(sms), SCHED_ID_HALT, 0, on_halt_event_impl.cast[void&?], sms)
+    return
+
+def op_daa(sms: mutable void&?) -> void:
+    can Unsafe.PointerCast:
+        cpu: mutable Z80& = cpu_of(sms)
+        if cpu.main.FN != 0.u8():
+            if cpu.main.FC != 0.u8():
+                cpu.main.A <- cpu.main.A - 0x60.u8()
+                cpu.main.FC <- 1.u8()
+            if cpu.main.FH != 0.u8():
+                cpu.main.A <- cpu.main.A - 0x6.u8()
+        else:
+            if cpu.main.FC != 0.u8() or cpu.main.A > 0x99.u8():
+                cpu.main.A <- cpu.main.A + 0x60.u8()
+                cpu.main.FC <- 1.u8()
+            if cpu.main.FH != 0.u8() or (cpu.main.A & 0x0F.u8()) > 0x09.u8():
+                cpu.main.A <- cpu.main.A + 0x6.u8()
+        cpu.main.FP <- b2u8(SMS_parity8(cpu.main.A))
+        cpu.main.FZ <- b2u8(cpu.main.A == 0.u8())
+        cpu.main.FS <- (cpu.main.A.u32() >> 7).u8()
+        cpu.main.FB3 <- bit3(cpu.main.A.u32())
+        cpu.main.FB5 <- bit5(cpu.main.A.u32())
+    return
+
+def op_ccf(sms: mutable void&?) -> void:
+    can Unsafe.PointerCast:
+        cpu: mutable Z80& = cpu_of(sms)
+        cpu.main.FH <- cpu.main.FC
+        cpu.main.FC <- cpu.main.FC ^ 1.u8()
+        cpu.main.FN <- 0.u8()
+        cpu.main.FB3 <- bit3(cpu.main.A.u32())
+        cpu.main.FB5 <- bit5(cpu.main.A.u32())
+    return
+
+def op_scf(sms: mutable void&?) -> void:
+    can Unsafe.PointerCast:
+        cpu: mutable Z80& = cpu_of(sms)
+        cpu.main.FC <- 1.u8()
+        cpu.main.FH <- 0.u8()
+        cpu.main.FN <- 0.u8()
+        cpu.main.FB3 <- bit3(cpu.main.A.u32())
+        cpu.main.FB5 <- bit5(cpu.main.A.u32())
+    return
+
+def op_cpl(sms: mutable void&?) -> void:
+    can Unsafe.PointerCast:
+        cpu: mutable Z80& = cpu_of(sms)
+        cpu.main.A <- cpu.main.A ^ 0xFF.u8()
+        cpu.main.FH <- 1.u8()
+        cpu.main.FN <- 1.u8()
+        cpu.main.FB3 <- bit3(cpu.main.A.u32())
+        cpu.main.FB5 <- bit5(cpu.main.A.u32())
+    return
+
+def op_rrd(sms: mutable void&?) -> void:
+    can Unsafe.PointerCast:
+        cpu: mutable Z80& = cpu_of(sms)
+        hl: u16 = get_hl(cpu)
+        a: u8 = cpu.main.A
+        value: u8 = SMS_read8(sms, hl)
+        SMS_write8(sms, hl, (((a.u32() << 4) | (value.u32() >> 4)) & 0xFF).u8())
+        cpu.main.A <- (a & 0xF0.u8()) | (value & 0x0F.u8())
+        cpu.main.FN <- 0.u8()
+        cpu.main.FP <- b2u8(SMS_parity8(cpu.main.A))
+        cpu.main.FH <- 0.u8()
+        cpu.main.FB3 <- bit3(cpu.main.A.u32())
+        cpu.main.FB5 <- bit5(cpu.main.A.u32())
+        cpu.main.FZ <- b2u8(cpu.main.A == 0.u8())
+        cpu.main.FS <- (cpu.main.A.u32() >> 7).u8()
+    return
+
+def op_rld(sms: mutable void&?) -> void:
+    can Unsafe.PointerCast:
+        cpu: mutable Z80& = cpu_of(sms)
+        hl: u16 = get_hl(cpu)
+        a: u8 = cpu.main.A
+        value: u8 = SMS_read8(sms, hl)
+        SMS_write8(sms, hl, (((a.u32() & 0x0F) | (value.u32() << 4)) & 0xFF).u8())
+        cpu.main.A <- (a & 0xF0.u8()) | ((value.u32() >> 4).u8())
+        cpu.main.FN <- 0.u8()
+        cpu.main.FP <- b2u8(SMS_parity8(cpu.main.A))
+        cpu.main.FH <- 0.u8()
+        cpu.main.FB3 <- bit3(cpu.main.A.u32())
+        cpu.main.FB5 <- bit5(cpu.main.A.u32())
+        cpu.main.FZ <- b2u8(cpu.main.A == 0.u8())
+        cpu.main.FS <- (cpu.main.A.u32() >> 7).u8()
+    return
+
+def op_ld_a_i(sms: mutable void&?) -> void:
+    can Unsafe.PointerCast:
+        cpu: mutable Z80& = cpu_of(sms)
+        cpu.main.A <- cpu.I
+        cpu.main.FN <- 0.u8()
+        cpu.main.FP <- cpu.IFF2
+        cpu.main.FH <- 0.u8()
+        cpu.main.FZ <- b2u8(cpu.main.A == 0.u8())
+        cpu.main.FS <- (cpu.main.A.u32() >> 7).u8()
+    return
+
+def op_ld_a_r(sms: mutable void&?) -> void:
+    can Unsafe.PointerCast:
+        cpu: mutable Z80& = cpu_of(sms)
+        sched: mutable Scheduler& = sched_of(sms)
+        rng: u32 = cpu.main.H.u32() + cpu.main.A.u32() + cpu.main.C.u32() + sched.cycles.u32()
+        cpu.main.A <- (cpu.R & 0x80.u8()) | ((rng & 0x7F).u8())
+        cpu.main.FN <- 0.u8()
+        cpu.main.FP <- cpu.IFF2
+        cpu.main.FH <- 0.u8()
+        cpu.main.FZ <- b2u8(cpu.main.A == 0.u8())
+        cpu.main.FS <- (cpu.main.A.u32() >> 7).u8()
+    return
+
+# ---------- CB prefix ----------
+
+# returns -1 when no writeback (BIT), else the result byte (0..255)
+def cb_dispatch(sms: mutable void&?, opcode: u8, value: u8) -> i32:
+    sel: u8 = (opcode.u32() >> 3).u8() & 0x1F.u8()
+    match sel:
+        0x00:
+            return cb_rlc(sms, value).i32()
+        0x01:
+            return cb_rrc(sms, value).i32()
+        0x02:
+            return cb_rl(sms, value).i32()
+        0x03:
+            return cb_rr(sms, value).i32()
+        0x04:
+            return cb_sla(sms, value).i32()
+        0x05:
+            return cb_sra(sms, value).i32()
+        0x06:
+            return cb_sll(sms, value).i32()
+        0x07:
+            return cb_srl(sms, value).i32()
+        0x08 | 0x09 | 0x0A | 0x0B | 0x0C | 0x0D | 0x0E | 0x0F:
+            cb_bit(sms, value, (1.u32() << (sel.u32() & 0x7)).u8())
+            return -1
+        0x10 | 0x11 | 0x12 | 0x13 | 0x14 | 0x15 | 0x16 | 0x17:
+            return (value & (((1.u32() << (sel.u32() & 0x7)) ^ 0xFFFFFFFF.u32()) & 0xFF).u8()).i32()
+        _:
+            return (value | (1.u32() << (sel.u32() & 0x7)).u8()).i32()
+
+def execute_cb(sms: mutable void&?) -> void:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex:
+        cpu: mutable Z80& = cpu_of(sms)
+        opcode: u8 = SMS_read8(sms, cpu.PC)
+        cpu.PC <- cpu.PC + 1.u16()
+        value: u8 = get_r8(sms, opcode)
+        r: i32 = cb_dispatch(sms, opcode, value)
+        if r >= 0:
+            set_r8(sms, (r.u32() & 0xFF).u8(), opcode)
+        cpu.cycles <- cpu.cycles + CYC_CB[opcode.usize()].u16()
+    return
+
+def execute_cb_ixiy(sms: mutable void&?, ixy: u16) -> void:
+    can Unsafe.PointerCast:
+        cpu: mutable Z80& = cpu_of(sms)
+        d: u8 = SMS_read8(sms, cpu.PC)
+        cpu.PC <- cpu.PC + 1.u16()
+        addr: u16 = ((ixy.u32() + sext16(d)) & 0xFFFF).u16()
+        value: u8 = SMS_read8(sms, addr)
+        opcode: u8 = SMS_read8(sms, cpu.PC)
+        cpu.PC <- cpu.PC + 1.u16()
+        r: i32 = cb_dispatch(sms, opcode, value)
+        if r >= 0:
+            result: u8 = (r.u32() & 0xFF).u8()
+            match opcode & 0x7:
+                0x0:
+                    cpu.main.B <- result
+                0x1:
+                    cpu.main.C <- result
+                0x2:
+                    cpu.main.D <- result
+                0x3:
+                    cpu.main.E <- result
+                0x4:
+                    cpu.main.H <- result
+                0x5:
+                    cpu.main.L <- result
+                0x6:
+                    SMS_write8(sms, addr, result)
+                _:
+                    cpu.main.A <- result
+            cpu.cycles <- cpu.cycles + 23.u16()
+        else:
+            # IXIY BIT: B3/B5 come from addr high byte
+            cpu.main.FB3 <- bit3(addr.u32() >> 8)
+            cpu.main.FB5 <- bit5(addr.u32() >> 8)
+            cpu.cycles <- cpu.cycles + 20.u16()
+    return
+
+# ---------- DD/FD prefix ----------
+
+def ixy_hi(cpu: mutable Z80&, iy: bool) -> u8:
+    if iy:
+        return cpu.IYH
+    return cpu.IXH
+
+def ixy_lo(cpu: mutable Z80&, iy: bool) -> u8:
+    if iy:
+        return cpu.IYL
+    return cpu.IXL
+
+def set_ixy_hi(cpu: mutable Z80&, iy: bool, v: u8) -> void:
+    if iy:
+        cpu.IYH <- v
+    else:
+        cpu.IXH <- v
+    return
+
+def set_ixy_lo(cpu: mutable Z80&, iy: bool, v: u8) -> void:
+    if iy:
+        cpu.IYL <- v
+    else:
+        cpu.IXL <- v
+    return
+
+def read_disp_addr(sms: mutable void&?, pair: u16) -> u16:
+    can Unsafe.PointerCast:
+        cpu: mutable Z80& = cpu_of(sms)
+        d: u8 = SMS_read8(sms, cpu.PC)
+        cpu.PC <- cpu.PC + 1.u16()
+        return ((pair.u32() + sext16(d)) & 0xFFFF).u16()
+
+def ld_imm_r16(sms: mutable void&?, r16: u16) -> void:
+    can Unsafe.PointerCast:
+        cpu: mutable Z80& = cpu_of(sms)
+        addr: u16 = SMS_read16(sms, cpu.PC)
+        cpu.PC <- cpu.PC + 2.u16()
+        SMS_write16(sms, addr, r16)
+    return
+
+def execute_ixiy(sms: mutable void&?, iy: bool) -> void:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex:
+        cpu: mutable Z80& = cpu_of(sms)
+        opcode: u8 = SMS_read8(sms, cpu.PC)
+        cpu.PC <- cpu.PC + 1.u16()
+        pair: u16 = ((ixy_hi(cpu, iy).u32() << 8) | ixy_lo(cpu, iy).u32()).u16()
+        cpu.cycles <- cpu.cycles + CYC_DDFD[opcode.usize()].u16()
+        match opcode:
+            0x09:
+                result: u16 = add_dd_16(sms, pair, get_bc(cpu))
+                set_ixy_hi(cpu, iy, ((result.u32() >> 8) & 0xFF).u8())
+                set_ixy_lo(cpu, iy, (result.u32() & 0xFF).u8())
+            0x19:
+                result: u16 = add_dd_16(sms, pair, get_de(cpu))
+                set_ixy_hi(cpu, iy, ((result.u32() >> 8) & 0xFF).u8())
+                set_ixy_lo(cpu, iy, (result.u32() & 0xFF).u8())
+            0x29:
+                result: u16 = add_dd_16(sms, pair, pair)
+                set_ixy_hi(cpu, iy, ((result.u32() >> 8) & 0xFF).u8())
+                set_ixy_lo(cpu, iy, (result.u32() & 0xFF).u8())
+            0x39:
+                result: u16 = add_dd_16(sms, pair, cpu.SP)
+                set_ixy_hi(cpu, iy, ((result.u32() >> 8) & 0xFF).u8())
+                set_ixy_lo(cpu, iy, (result.u32() & 0xFF).u8())
+            0x21:
+                lo: u8 = SMS_read8(sms, cpu.PC)
+                cpu.PC <- cpu.PC + 1.u16()
+                hi: u8 = SMS_read8(sms, cpu.PC)
+                cpu.PC <- cpu.PC + 1.u16()
+                set_ixy_lo(cpu, iy, lo)
+                set_ixy_hi(cpu, iy, hi)
+            0x22:
+                ld_imm_r16(sms, pair)
+            0x23:
+                nlo: u8 = ixy_lo(cpu, iy) + 1.u8()
+                set_ixy_lo(cpu, iy, nlo)
+                if nlo == 0x00.u8():
+                    set_ixy_hi(cpu, iy, ixy_hi(cpu, iy) + 1.u8())
+            0x2B:
+                nlo2: u8 = ixy_lo(cpu, iy) - 1.u8()
+                set_ixy_lo(cpu, iy, nlo2)
+                if nlo2 == 0xFF.u8():
+                    set_ixy_hi(cpu, iy, ixy_hi(cpu, iy) - 1.u8())
+            0x2A:
+                addr: u16 = SMS_read16(sms, cpu.PC)
+                cpu.PC <- cpu.PC + 2.u16()
+                rr: u16 = SMS_read16(sms, addr)
+                set_ixy_hi(cpu, iy, (rr.u32() >> 8).u8())
+                set_ixy_lo(cpu, iy, (rr.u32() & 0xFF).u8())
+            0x34:
+                addr2: u16 = read_disp_addr(sms, pair)
+                SMS_write8(sms, addr2, alu_inc8(sms, SMS_read8(sms, addr2)))
+            0x35:
+                addr3: u16 = read_disp_addr(sms, pair)
+                SMS_write8(sms, addr3, alu_dec8(sms, SMS_read8(sms, addr3)))
+            0x36:
+                addr4: u16 = read_disp_addr(sms, pair)
+                v36: u8 = SMS_read8(sms, cpu.PC)
+                cpu.PC <- cpu.PC + 1.u16()
+                SMS_write8(sms, addr4, v36)
+            0x64:
+                pass
+            0x65:
+                set_ixy_hi(cpu, iy, ixy_lo(cpu, iy))
+            0x6C:
+                set_ixy_lo(cpu, iy, ixy_hi(cpu, iy))
+            0x6D:
+                pass
+            0x60 | 0x61 | 0x62 | 0x63 | 0x67:
+                set_ixy_hi(cpu, iy, get_r8(sms, opcode))
+            0x68 | 0x69 | 0x6A | 0x6B | 0x6F:
+                set_ixy_lo(cpu, iy, get_r8(sms, opcode))
+            0x8E:
+                alu_adc(sms, SMS_read8(sms, read_disp_addr(sms, pair)))
+            0x26:
+                v26: u8 = SMS_read8(sms, cpu.PC)
+                cpu.PC <- cpu.PC + 1.u16()
+                set_ixy_hi(cpu, iy, v26)
+            0x2E:
+                v2e: u8 = SMS_read8(sms, cpu.PC)
+                cpu.PC <- cpu.PC + 1.u16()
+                set_ixy_lo(cpu, iy, v2e)
+            0x24:
+                set_ixy_hi(cpu, iy, alu_inc8(sms, ixy_hi(cpu, iy)))
+            0x2C:
+                set_ixy_lo(cpu, iy, alu_inc8(sms, ixy_lo(cpu, iy)))
+            0x25:
+                set_ixy_hi(cpu, iy, alu_dec8(sms, ixy_hi(cpu, iy)))
+            0x2D:
+                set_ixy_lo(cpu, iy, alu_dec8(sms, ixy_lo(cpu, iy)))
+            0x84:
+                alu_add(sms, ixy_hi(cpu, iy).u16())
+            0x85:
+                alu_add(sms, ixy_lo(cpu, iy).u16())
+            0x86:
+                alu_add(sms, SMS_read8(sms, read_disp_addr(sms, pair)).u16())
+            0x94:
+                alu_sub(sms, ixy_hi(cpu, iy).u16())
+            0x95:
+                alu_sub(sms, ixy_lo(cpu, iy).u16())
+            0x96:
+                alu_sub(sms, SMS_read8(sms, read_disp_addr(sms, pair)).u16())
+            0x9E:
+                alu_sbc(sms, SMS_read8(sms, read_disp_addr(sms, pair)))
+            0xA4:
+                alu_and(sms, ixy_hi(cpu, iy))
+            0xA5:
+                alu_and(sms, ixy_lo(cpu, iy))
+            0xA6:
+                alu_and(sms, SMS_read8(sms, read_disp_addr(sms, pair)))
+            0xAC:
+                alu_xor(sms, ixy_hi(cpu, iy))
+            0xAD:
+                alu_xor(sms, ixy_lo(cpu, iy))
+            0xAE:
+                alu_xor(sms, SMS_read8(sms, read_disp_addr(sms, pair)))
+            0xB4:
+                alu_or(sms, ixy_hi(cpu, iy))
+            0xB5:
+                alu_or(sms, ixy_lo(cpu, iy))
+            0xB6:
+                alu_or(sms, SMS_read8(sms, read_disp_addr(sms, pair)))
+            0xBC:
+                alu_cp(sms, ixy_hi(cpu, iy))
+            0xBD:
+                alu_cp(sms, ixy_lo(cpu, iy))
+            0xBE:
+                alu_cp(sms, SMS_read8(sms, read_disp_addr(sms, pair)))
+            0xE9:
+                cpu.PC <- pair
+            0xF9:
+                cpu.SP <- pair
+            0x44 | 0x4C | 0x54 | 0x5C | 0x7C:
+                set_r8(sms, ixy_hi(cpu, iy), (opcode.u32() >> 3).u8())
+            0x45 | 0x4D | 0x55 | 0x5D | 0x7D:
+                set_r8(sms, ixy_lo(cpu, iy), (opcode.u32() >> 3).u8())
+            0x46 | 0x4E | 0x56 | 0x5E | 0x66 | 0x6E | 0x7E:
+                set_r8(sms, SMS_read8(sms, read_disp_addr(sms, pair)), (opcode.u32() >> 3).u8())
+            0x70 | 0x71 | 0x72 | 0x73 | 0x74 | 0x75 | 0x77:
+                addr5: u16 = read_disp_addr(sms, pair)
+                SMS_write8(sms, addr5, get_r8(sms, opcode))
+            0xE3:
+                value: u16 = SMS_read16(sms, cpu.SP)
+                SMS_write16(sms, cpu.SP, pair)
+                set_ixy_hi(cpu, iy, (value.u32() >> 8).u8())
+                set_ixy_lo(cpu, iy, (value.u32() & 0xFF).u8())
+            0xE5:
+                op_push(sms, pair)
+            0xE1:
+                rp: u16 = op_pop(sms)
+                set_ixy_hi(cpu, iy, (rp.u32() >> 8).u8())
+                set_ixy_lo(cpu, iy, (rp.u32() & 0xFF).u8())
+            0xCB:
+                execute_cb_ixiy(sms, pair)
+            _:
+                pass
+    return
+
+# ---------- ED prefix ----------
+
+def execute_ed(sms: mutable void&?) -> void:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex:
+        cpu: mutable Z80& = cpu_of(sms)
+        opcode: u8 = SMS_read8(sms, cpu.PC)
+        cpu.PC <- cpu.PC + 1.u16()
+        cpu.cycles <- cpu.cycles + CYC_ED[opcode.usize()].u16()
+        match opcode:
+            0x40:
+                cpu.main.B <- op_in(sms)
+            0x48:
+                cpu.main.C <- op_in(sms)
+            0x50:
+                cpu.main.D <- op_in(sms)
+            0x58:
+                cpu.main.E <- op_in(sms)
+            0x60:
+                cpu.main.H <- op_in(sms)
+            0x68:
+                cpu.main.L <- op_in(sms)
+            0x70:
+                _ = op_in(sms)
+            0x78:
+                cpu.main.A <- op_in(sms)
+            0x41:
+                op_out(sms, cpu.main.B)
+            0x49:
+                op_out(sms, cpu.main.C)
+            0x51:
+                op_out(sms, cpu.main.D)
+            0x59:
+                op_out(sms, cpu.main.E)
+            0x61:
+                op_out(sms, cpu.main.H)
+            0x69:
+                op_out(sms, cpu.main.L)
+            0x71:
+                op_out(sms, 0.u8())
+            0x79:
+                op_out(sms, cpu.main.A)
+            0x45 | 0x55 | 0x5D | 0x65 | 0x6D | 0x75 | 0x7D:
+                op_retn(sms)
+            0x4D:
+                op_ret(sms)
+            0x43:
+                ld_imm_r16(sms, get_bc(cpu))
+            0x53:
+                ld_imm_r16(sms, get_de(cpu))
+            0x63:
+                ld_imm_r16(sms, get_hl(cpu))
+            0x73:
+                ld_imm_r16(sms, cpu.SP)
+            0x4B:
+                addr: u16 = SMS_read16(sms, cpu.PC)
+                cpu.PC <- cpu.PC + 2.u16()
+                set_bc(cpu, SMS_read16(sms, addr))
+            0x5B:
+                addr2: u16 = SMS_read16(sms, cpu.PC)
+                cpu.PC <- cpu.PC + 2.u16()
+                set_de(cpu, SMS_read16(sms, addr2))
+            0x6B:
+                addr3: u16 = SMS_read16(sms, cpu.PC)
+                cpu.PC <- cpu.PC + 2.u16()
+                set_hl(cpu, SMS_read16(sms, addr3))
+            0x7B:
+                addr4: u16 = SMS_read16(sms, cpu.PC)
+                cpu.PC <- cpu.PC + 2.u16()
+                cpu.SP <- SMS_read16(sms, addr4)
+            0x42:
+                sbc_hl(sms, get_bc(cpu).u32())
+            0x52:
+                sbc_hl(sms, get_de(cpu).u32())
+            0x62:
+                sbc_hl(sms, get_hl(cpu).u32())
+            0x72:
+                sbc_hl(sms, cpu.SP.u32())
+            0x4A:
+                adc_hl(sms, get_bc(cpu).u32())
+            0x5A:
+                adc_hl(sms, get_de(cpu).u32())
+            0x6A:
+                adc_hl(sms, get_hl(cpu).u32())
+            0x7A:
+                adc_hl(sms, cpu.SP.u32())
+            0x44 | 0x54 | 0x64 | 0x74 | 0x4C | 0x5C | 0x6C | 0x7C:
+                op_neg(sms)
+            0x46 | 0x66 | 0x56 | 0x76 | 0x5E | 0x7E:
+                pass
+            0x47:
+                cpu.I <- cpu.main.A
+            0x4F:
+                cpu.R <- cpu.main.A
+            0x57:
+                op_ld_a_i(sms)
+            0x5F:
+                op_ld_a_r(sms)
+            0x67:
+                op_rrd(sms)
+            0x6F:
+                op_rld(sms)
+            0xA0:
+                ldi_ldd(sms, 1)
+            0xB0:
+                ldi_ldd(sms, 1)
+                op_ldir_lddr_tail(sms)
+            0xA8:
+                ldi_ldd(sms, -1)
+            0xB8:
+                ldi_ldd(sms, -1)
+                op_ldir_lddr_tail(sms)
+            0xA1:
+                cpi_cpd(sms, 1)
+            0xB1:
+                cpi_cpd(sms, 1)
+                op_cpir_cpdr_tail(sms)
+            0xA9:
+                cpi_cpd(sms, -1)
+            0xB9:
+                cpi_cpd(sms, -1)
+                op_cpir_cpdr_tail(sms)
+            0xA2:
+                ini_ind(sms, 1)
+            0xB2:
+                ini_ind(sms, 1)
+                op_b_repeat_tail(sms)
+            0xAA:
+                ini_ind(sms, -1)
+            0xBA:
+                ini_ind(sms, -1)
+                op_b_repeat_tail(sms)
+            0xA3:
+                outi_outd(sms, 1)
+            0xB3:
+                outi_outd(sms, 1)
+                op_b_repeat_tail(sms)
+            0xAB:
+                outi_outd(sms, -1)
+            0xBB:
+                outi_outd(sms, -1)
+                op_b_repeat_tail(sms)
+            _:
+                pass
+    return
+
+# ---------- main dispatch ----------
+
+def execute(sms: mutable void&?) -> void:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex, Unsafe.StaleRef:
+        cpu: mutable Z80& = cpu_of(sms)
+        opcode: u8 = SMS_read8(sms, cpu.PC)
+        cpu.PC <- cpu.PC + 1.u16()
+        cpu.cycles <- cpu.cycles + CYC_00[opcode.usize()].u16()
+        match opcode:
+            0x00:
+                pass
+            0x07:
+                op_rlca(sms)
+            0x0F:
+                op_rrca(sms)
+            0x17:
+                op_rla(sms)
+            0x1F:
+                op_rra(sms)
+            0x2F:
+                op_cpl(sms)
+            0x27:
+                op_daa(sms)
+            0x37:
+                op_scf(sms)
+            0x3F:
+                op_ccf(sms)
+            0x04 | 0x0C | 0x14 | 0x1C | 0x24 | 0x2C | 0x34 | 0x3C:
+                idx: u8 = (opcode.u32() >> 3).u8()
+                set_r8(sms, alu_inc8(sms, get_r8(sms, idx)), idx)
+            0x05 | 0x0D | 0x15 | 0x1D | 0x25 | 0x2D | 0x35 | 0x3D:
+                idx2: u8 = (opcode.u32() >> 3).u8()
+                set_r8(sms, alu_dec8(sms, get_r8(sms, idx2)), idx2)
+            0x03 | 0x13 | 0x23 | 0x33:
+                idx3: u8 = (opcode.u32() >> 4).u8()
+                set_r16(sms, get_r16(sms, idx3) + 1.u16(), idx3)
+            0x0B | 0x1B | 0x2B | 0x3B:
+                idx4: u8 = (opcode.u32() >> 4).u8()
+                set_r16(sms, get_r16(sms, idx4) - 1.u16(), idx4)
+            0x09 | 0x19 | 0x29 | 0x39:
+                value: u16 = get_r16(sms, (opcode.u32() >> 4).u8())
+                hl: u32 = get_hl(cpu).u32()
+                wide: u32 = hl + value.u32()
+                result: u16 = (wide & 0xFFFF).u16()
+                cpu.main.FC <- b2u8(wide > 0xFFFF.u32())
+                cpu.main.FH <- b2u8(((hl & 0xFFF) + (value.u32() & 0xFFF)) > 0xFFF.u32())
+                cpu.main.FN <- 0.u8()
+                cpu.main.FB3 <- bit3(result.u32() >> 8)
+                cpu.main.FB5 <- bit5(result.u32() >> 8)
+                set_hl(cpu, result)
+            0x01 | 0x11 | 0x21 | 0x31:
+                v16: u16 = SMS_read16(sms, cpu.PC)
+                cpu.PC <- cpu.PC + 2.u16()
+                set_r16(sms, v16, (opcode.u32() >> 4).u8())
+            0x02:
+                SMS_write8(sms, get_bc(cpu), cpu.main.A)
+            0x12:
+                SMS_write8(sms, get_de(cpu), cpu.main.A)
+            0x0A:
+                cpu.main.A <- SMS_read8(sms, get_bc(cpu))
+            0x1A:
+                cpu.main.A <- SMS_read8(sms, get_de(cpu))
+            0x22:
+                ld_imm_r16(sms, get_hl(cpu))
+            0x2A:
+                addr: u16 = SMS_read16(sms, cpu.PC)
+                cpu.PC <- cpu.PC + 2.u16()
+                set_hl(cpu, SMS_read16(sms, addr))
+            0x32:
+                addr2: u16 = SMS_read16(sms, cpu.PC)
+                cpu.PC <- cpu.PC + 2.u16()
+                SMS_write8(sms, addr2, cpu.main.A)
+            0x3A:
+                addr3: u16 = SMS_read16(sms, cpu.PC)
+                cpu.PC <- cpu.PC + 2.u16()
+                cpu.main.A <- SMS_read8(sms, addr3)
+            0xF9:
+                cpu.SP <- get_hl(cpu)
+            0x06 | 0x0E | 0x16 | 0x1E | 0x26 | 0x2E | 0x36 | 0x3E:
+                v8: u8 = SMS_read8(sms, cpu.PC)
+                cpu.PC <- cpu.PC + 1.u16()
+                set_r8(sms, v8, (opcode.u32() >> 3).u8())
+            0x41 | 0x42 | 0x43 | 0x44 | 0x45 | 0x46 | 0x47 | 0x48 | 0x4A | 0x4B | 0x4C | 0x4D | 0x4E | 0x4F | 0x50 | 0x51 | 0x53 | 0x54 | 0x55 | 0x56 | 0x57 | 0x58 | 0x59 | 0x5A | 0x5C | 0x5D | 0x5E | 0x5F | 0x60 | 0x61 | 0x62 | 0x63 | 0x65 | 0x66 | 0x67 | 0x68 | 0x69 | 0x6A | 0x6B | 0x6C | 0x6E | 0x6F | 0x70 | 0x71 | 0x72 | 0x73 | 0x74 | 0x75 | 0x77 | 0x78 | 0x79 | 0x7A | 0x7B | 0x7C | 0x7D | 0x7E:
+                set_r8(sms, get_r8(sms, opcode), (opcode.u32() >> 3).u8())
+            0x40 | 0x49 | 0x52 | 0x5B | 0x64 | 0x6D | 0x7F:
+                pass
+            0x76:
+                op_halt(sms)
+            0x80 | 0x81 | 0x82 | 0x83 | 0x84 | 0x85 | 0x86 | 0x87:
+                alu_add(sms, get_r8(sms, opcode).u16())
+            0x88 | 0x89 | 0x8A | 0x8B | 0x8C | 0x8D | 0x8E | 0x8F:
+                alu_adc(sms, get_r8(sms, opcode))
+            0x90 | 0x91 | 0x92 | 0x93 | 0x94 | 0x95 | 0x96 | 0x97:
+                alu_sub(sms, get_r8(sms, opcode).u16())
+            0x98 | 0x99 | 0x9A | 0x9B | 0x9C | 0x9D | 0x9E | 0x9F:
+                alu_sbc(sms, get_r8(sms, opcode))
+            0xA0 | 0xA1 | 0xA2 | 0xA3 | 0xA4 | 0xA5 | 0xA6 | 0xA7:
+                alu_and(sms, get_r8(sms, opcode))
+            0xA8 | 0xA9 | 0xAA | 0xAB | 0xAC | 0xAD | 0xAE | 0xAF:
+                alu_xor(sms, get_r8(sms, opcode))
+            0xB0 | 0xB1 | 0xB2 | 0xB3 | 0xB4 | 0xB5 | 0xB6 | 0xB7:
+                alu_or(sms, get_r8(sms, opcode))
+            0xB8 | 0xB9 | 0xBA | 0xBB | 0xBC | 0xBD | 0xBE | 0xBF:
+                alu_cp(sms, get_r8(sms, opcode))
+            0xC6:
+                i1: u8 = SMS_read8(sms, cpu.PC)
+                cpu.PC <- cpu.PC + 1.u16()
+                alu_add(sms, i1.u16())
+            0xCE:
+                i2: u8 = SMS_read8(sms, cpu.PC)
+                cpu.PC <- cpu.PC + 1.u16()
+                alu_adc(sms, i2)
+            0xD6:
+                i3: u8 = SMS_read8(sms, cpu.PC)
+                cpu.PC <- cpu.PC + 1.u16()
+                alu_sub(sms, i3.u16())
+            0xDE:
+                i4: u8 = SMS_read8(sms, cpu.PC)
+                cpu.PC <- cpu.PC + 1.u16()
+                alu_sbc(sms, i4)
+            0xE6:
+                i5: u8 = SMS_read8(sms, cpu.PC)
+                cpu.PC <- cpu.PC + 1.u16()
+                alu_and(sms, i5)
+            0xEE:
+                i6: u8 = SMS_read8(sms, cpu.PC)
+                cpu.PC <- cpu.PC + 1.u16()
+                alu_xor(sms, i6)
+            0xF6:
+                i7: u8 = SMS_read8(sms, cpu.PC)
+                cpu.PC <- cpu.PC + 1.u16()
+                alu_or(sms, i7)
+            0xFE:
+                i8v: u8 = SMS_read8(sms, cpu.PC)
+                cpu.PC <- cpu.PC + 1.u16()
+                alu_cp(sms, i8v)
+            0x10:
+                op_djnz(sms)
+            0x18:
+                op_jr(sms)
+                cpu.PC <- cpu.PC  # keep C shape: JR already advanced
+            0xE9:
+                cpu.PC <- get_hl(cpu)
+            0xC3:
+                op_jp(sms)
+            0xC9:
+                op_ret(sms)
+            0xCD:
+                op_call(sms)
+            0xC1:
+                set_bc(cpu, op_pop(sms))
+            0xD1:
+                set_de(cpu, op_pop(sms))
+            0xE1:
+                set_hl(cpu, op_pop(sms))
+            0xF1:
+                set_af(cpu, op_pop(sms))
+            0xC5:
+                op_push(sms, get_bc(cpu))
+            0xD5:
+                op_push(sms, get_de(cpu))
+            0xE5:
+                op_push(sms, get_hl(cpu))
+            0xF5:
+                op_push(sms, get_af(cpu))
+            0x20:
+                op_jr_cc(sms, cpu.main.FZ == 0.u8())
+            0x28:
+                op_jr_cc(sms, cpu.main.FZ != 0.u8())
+            0x30:
+                op_jr_cc(sms, cpu.main.FC == 0.u8())
+            0x38:
+                op_jr_cc(sms, cpu.main.FC != 0.u8())
+            0xC0:
+                op_ret_cc(sms, cpu.main.FZ == 0.u8())
+            0xC8:
+                op_ret_cc(sms, cpu.main.FZ != 0.u8())
+            0xD0:
+                op_ret_cc(sms, cpu.main.FC == 0.u8())
+            0xD8:
+                op_ret_cc(sms, cpu.main.FC != 0.u8())
+            0xE0:
+                op_ret_cc(sms, cpu.main.FP == 0.u8())
+            0xE8:
+                op_ret_cc(sms, cpu.main.FP != 0.u8())
+            0xF0:
+                op_ret_cc(sms, cpu.main.FS == 0.u8())
+            0xF8:
+                op_ret_cc(sms, cpu.main.FS != 0.u8())
+            0xC2:
+                op_jp_cc(sms, cpu.main.FZ == 0.u8())
+            0xCA:
+                op_jp_cc(sms, cpu.main.FZ != 0.u8())
+            0xD2:
+                op_jp_cc(sms, cpu.main.FC == 0.u8())
+            0xDA:
+                op_jp_cc(sms, cpu.main.FC != 0.u8())
+            0xE2:
+                op_jp_cc(sms, cpu.main.FP == 0.u8())
+            0xEA:
+                op_jp_cc(sms, cpu.main.FP != 0.u8())
+            0xF2:
+                op_jp_cc(sms, cpu.main.FS == 0.u8())
+            0xFA:
+                op_jp_cc(sms, cpu.main.FS != 0.u8())
+            0xC4:
+                op_call_cc(sms, cpu.main.FZ == 0.u8())
+            0xCC:
+                op_call_cc(sms, cpu.main.FZ != 0.u8())
+            0xD4:
+                op_call_cc(sms, cpu.main.FC == 0.u8())
+            0xDC:
+                op_call_cc(sms, cpu.main.FC != 0.u8())
+            0xE4:
+                op_call_cc(sms, cpu.main.FP == 0.u8())
+            0xEC:
+                op_call_cc(sms, cpu.main.FP != 0.u8())
+            0xF4:
+                op_call_cc(sms, cpu.main.FS == 0.u8())
+            0xFC:
+                op_call_cc(sms, cpu.main.FS != 0.u8())
+            0xC7 | 0xCF | 0xD7 | 0xDF | 0xE7 | 0xEF | 0xF7 | 0xFF:
+                op_rst(sms, (opcode & 0x38.u8()).u16())
+            0x08:
+                op_ex_af_af(sms)
+            0xD9:
+                op_exx(sms)
+            0xE3:
+                op_ex_sp_hl(sms)
+            0xEB:
+                op_ex_de_hl(sms)
+            0xD3:
+                port: u8 = SMS_read8(sms, cpu.PC)
+                cpu.PC <- cpu.PC + 1.u16()
+                SMS_write_io(sms, port, cpu.main.A)
+            0xDB:
+                port2: u8 = SMS_read8(sms, cpu.PC)
+                cpu.PC <- cpu.PC + 1.u16()
+                cpu.main.A <- SMS_read_io(sms, port2)
+            0xF3:
+                op_di(sms)
+            0xFB:
+                op_ei(sms)
+            0xCB:
+                execute_cb(sms)
+            0xDD:
+                execute_ixiy(sms, false)
+            0xED:
+                execute_ed(sms)
+            _:
+                # 0xFD
+                execute_ixiy(sms, true)
+    return
+
+# ---------- scheduler inline helpers ----------
+
+def sched_should_fire(s: mutable Scheduler&) -> bool:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex:
+        ev: mutable SchedulerEvent& = s.events.cast[mutable SchedulerEvent&]
+        return ev[s.next_event_id.usize()].time <= s.cycles
+
+# ---------- exported API ----------
+
+def run_impl(sms: mutable void&?) -> void:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex, Unsafe.StaleRef:
+        cpu: mutable Z80& = cpu_of(sms)
+        sched: mutable Scheduler& = sched_of(sms)
+        # optional per-instruction trace hook (only present in the trace binary)
+        rtld_default: usize = 0.usize() - 2.usize()
+        tfn: usize = dlsym(rtld_default, "sms_trace_instr")
+        while sched_should_fire(sched) == false:
+            cpu.cycles <- 0.u16()
+            if tfn != 0.usize():
+                tf: fn(mutable void&?) -> void = tfn.cast[fn(mutable void&?) -> void]
+                tf(sms)
+            execute(sms)
+            sched.cycles <- sched.cycles + cpu.cycles.i32()
+    return
+
+def is_irq_pending(sms: mutable void&?) -> bool:
+    can Unsafe.PointerCast:
+        cpu: mutable Z80& = cpu_of(sms)
+        return cpu.IFF1 != 0.u8() and vdp_has_interrupt(sms)
+
+def halt_loop_impl(sms: mutable void&?) -> void:
+    can Unsafe.PointerCast:
+        cpu: mutable Z80& = cpu_of(sms)
+        sched: mutable Scheduler& = sched_of(sms)
+        while frame_end_of(sms) == 0.u8() and cpu.execution_mode == MODE_HALT:
+            scheduler_advance_to_next_event(sched)
+            scheduler_fire(sched)
+    return
+
+def nmi_impl(sms: mutable void&?) -> void:
+    can Unsafe.PointerCast:
+        cpu: mutable Z80& = cpu_of(sms)
+        cpu.execution_mode <- MODE_RUNNING
+        cpu.IFF2 <- b2u8(cpu.IFF1 != 0.u8() or cpu.ei_delay != 0.u8())
+        cpu.IFF1 <- 0.u8()
+        cpu.ei_delay <- 0.u8()
+        cpu.cycles <- cpu.cycles + 11.u16()
+        op_rst(sms, 0x66.u16())
+    return
+
+def on_halt_event_impl(user: mutable void&?, id: u32, cycles_late: u32) -> void:
+    halt_loop_impl(user)
+    return
+
+def on_irq_event_impl(user: mutable void&?, id: u32, cycles_late: u32) -> void:
+    can Unsafe.PointerCast, Unsafe.StaleRef:
+        cpu: mutable Z80& = cpu_of(user)
+        if cpu.ei_delay != 0.u8():
+            cpu.ei_delay <- 0.u8()
+            cpu.IFF1 <- 1.u8()
+            cpu.IFF2 <- 1.u8()
+            scheduler_add(sched_of(user), id, 1, on_irq_event_impl.cast[void&?], user)
+        elif is_irq_pending(user):
+            cpu.IFF1 <- 0.u8()
+            cpu.IFF2 <- 0.u8()
+            cpu.execution_mode <- MODE_RUNNING
+            cpu.cycles <- cpu.cycles + 13.u16()
+            op_rst(user, 0x38.u16())
+    return
+
+def check_for_irq_impl(sms: mutable void&?) -> void:
+    can Unsafe.PointerCast, Unsafe.StaleRef:
+        cpu: mutable Z80& = cpu_of(sms)
+        if cpu.ei_delay != 0.u8() or is_irq_pending(sms):
+            scheduler_add(sched_of(sms), SCHED_ID_IRQ, 0, on_irq_event_impl.cast[void&?], sms)
+    return
+
+def get_reg_main_impl(sms: mutable void&?, idx: u8) -> u8:
+    can Unsafe.PointerCast:
+        cpu: mutable Z80& = cpu_of(sms)
+        match idx & 0x7:
+            0x0:
+                return cpu.main.B
+            0x1:
+                return cpu.main.C
+            0x2:
+                return cpu.main.D
+            0x3:
+                return cpu.main.E
+            0x4:
+                return cpu.main.H
+            0x5:
+                return cpu.main.L
+            0x6:
+                return f_get(cpu.main)
+            _:
+                return cpu.main.A
+
+def get_reg_alt_impl(sms: mutable void&?, idx: u8) -> u8:
+    can Unsafe.PointerCast:
+        cpu: mutable Z80& = cpu_of(sms)
+        match idx & 0x7:
+            0x0:
+                return cpu.alt.B
+            0x1:
+                return cpu.alt.C
+            0x2:
+                return cpu.alt.D
+            0x3:
+                return cpu.alt.E
+            0x4:
+                return cpu.alt.H
+            0x5:
+                return cpu.alt.L
+            0x6:
+                return f_get(cpu.alt)
+            _:
+                return cpu.alt.A
+
+def set_reg_main_impl(sms: mutable void&?, value: u8, idx: u8) -> void:
+    can Unsafe.PointerCast:
+        cpu: mutable Z80& = cpu_of(sms)
+        match idx & 0x7:
+            0x0:
+                cpu.main.B <- value
+            0x1:
+                cpu.main.C <- value
+            0x2:
+                cpu.main.D <- value
+            0x3:
+                cpu.main.E <- value
+            0x4:
+                cpu.main.H <- value
+            0x5:
+                cpu.main.L <- value
+            0x6:
+                f_set(cpu.main, value)
+            _:
+                cpu.main.A <- value
+    return
+
+def set_reg_alt_impl(sms: mutable void&?, value: u8, idx: u8) -> void:
+    can Unsafe.PointerCast:
+        cpu: mutable Z80& = cpu_of(sms)
+        match idx & 0x7:
+            0x0:
+                cpu.alt.B <- value
+            0x1:
+                cpu.alt.C <- value
+            0x2:
+                cpu.alt.D <- value
+            0x3:
+                cpu.alt.E <- value
+            0x4:
+                cpu.alt.H <- value
+            0x5:
+                cpu.alt.L <- value
+            0x6:
+                f_set(cpu.alt, value)
+            _:
+                cpu.alt.A <- value
+    return
+
+def init_impl(sms: mutable void&?) -> void:
+    can Unsafe.PointerCast:
+        cpu: mutable Z80& = cpu_of(sms)
+        cpu.PC <- 0x0000.u16()
+        cpu.SP <- 0xDFF0.u16()
+        cpu.main.A <- 0xFF.u8()
+        cpu.main.FC <- 1.u8()
+        cpu.main.FN <- 1.u8()
+        cpu.main.FP <- 1.u8()
+        cpu.main.FH <- 1.u8()
+        cpu.main.FB3 <- 1.u8()
+        cpu.main.FB5 <- 1.u8()
+        cpu.main.FZ <- 1.u8()
+        cpu.main.FS <- 1.u8()
+        cpu.R <- 0.u8()
+        cpu.IFF1 <- 0.u8()
+        cpu.IFF2 <- 0.u8()
+        cpu.ei_delay <- 0.u8()
+        cpu.execution_mode <- MODE_RUNNING
+    return
+
+export fn z80_init(sms: mutable void&?) -> void = init_impl
+export fn z80_run(sms: mutable void&?) -> void = run_impl
+export fn z80_nmi(sms: mutable void&?) -> void = nmi_impl
+export fn z80_check_for_irq(sms: mutable void&?) -> void = check_for_irq_impl
+export fn z80_halt_loop(sms: mutable void&?) -> void = halt_loop_impl
+export fn z80_get_reg_main(sms: mutable void&?, idx: u8) -> u8 = get_reg_main_impl
+export fn z80_get_reg_alt(sms: mutable void&?, idx: u8) -> u8 = get_reg_alt_impl
+export fn z80_set_reg_main(sms: mutable void&?, value: u8, idx: u8) -> void = set_reg_main_impl
+export fn z80_set_reg_alt(sms: mutable void&?, value: u8, idx: u8) -> void = set_reg_alt_impl
+export fn z80_on_irq_event(user: mutable void&?, id: u32, cycles_late: u32) -> void = on_irq_event_impl
+export fn z80_on_halt_event(user: mutable void&?, id: u32, cycles_late: u32) -> void = on_halt_event_impl

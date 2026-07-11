@@ -1,0 +1,210 @@
+# Elisa port of src/scheduler/scheduler.c — module #1 of the TotalSMS port.
+# C-ABI layout must match zig_src_patched/core/scheduler.h (no bitfields).
+# The static-inline accessors in scheduler.h are compiled into CALLERS, so this
+# module only supplies the non-inline functions; the struct layout must be exact:
+#   Scheduler { i32 cycles; u32 next_event_id; ptr events; ptr callbacks; u32 max_events; }
+# Raw C `void*` array pointers are held as `usize` (same 8-byte ABI) and cast to
+# typed refs for indexing.
+
+const TIMEOUT: i32 = 1073741823   # INT_MAX / 2
+const DISABLE: i32 = 2147483647   # INT_MAX
+
+struct SchedulerEvent layout(c):
+    time: mutable i32
+
+struct SchedulerEventCallback layout(c):
+    callback: mutable usize
+    user: mutable void&?
+
+struct Scheduler layout(c):
+    cycles: mutable i32
+    next_event_id: mutable u32
+    events: mutable usize
+    callbacks: mutable usize
+    max_events: mutable u32
+
+@callconv(c)
+extern calloc(n: usize, size: usize) -> mutable void&?
+
+@callconv(c)
+extern free(p: mutable void&?) -> void
+
+def events_base(s: mutable Scheduler&) -> mutable SchedulerEvent&:
+    can Unsafe.PointerCast:
+        return s.events.cast[mutable SchedulerEvent&]
+
+def cbs_base(s: mutable Scheduler&) -> mutable SchedulerEventCallback&:
+    can Unsafe.PointerCast:
+        return s.callbacks.cast[mutable SchedulerEventCallback&]
+
+def find_next_event(s: mutable Scheduler&) -> void:
+    can Unsafe.UncheckedIndex, Unsafe.PointerCast:
+        ev: mutable SchedulerEvent& = events_base(s)
+        new_id: mutable u32 = 0.u32()
+        i: mutable u32 = 1.u32()
+        while i < s.max_events:
+            if ev[i.usize()].time < ev[new_id.usize()].time:
+                new_id <- i
+            i <- i + 1.u32()
+        s.next_event_id <- new_id
+    return
+
+def sched_init(s: mutable Scheduler&, max_events: u32) -> i32:
+    can Unsafe.PointerCast:
+        s.max_events <- max_events + 1.u32()
+        n: usize = s.max_events.usize()
+        s.events <- calloc(n, size_of[SchedulerEvent]).cast[usize]
+        s.callbacks <- calloc(n, size_of[SchedulerEventCallback]).cast[usize]
+    return 0
+
+def sched_quit(s: mutable Scheduler&) -> void:
+    can Unsafe.PointerCast:
+        free(s.events.cast[mutable void&?])
+        s.events <- 0.usize()
+        free(s.callbacks.cast[mutable void&?])
+        s.callbacks <- 0.usize()
+    return
+
+def add_absolute(s: mutable Scheduler&, id: u32, event_time: i32, cb: void&?, user: mutable void&?) -> void:
+    can Unsafe.UncheckedIndex, Unsafe.PointerCast, Unsafe.StaleRef:
+        ev: mutable SchedulerEvent& = events_base(s)
+        cbs: mutable SchedulerEventCallback& = cbs_base(s)
+        ev[id.usize()].time <- event_time
+        cbs[id.usize()].callback <- cb.cast[usize]
+        cbs[id.usize()].user <- user
+        if id == s.next_event_id:
+            find_next_event(s)
+        elif ev[id.usize()].time < ev[s.next_event_id.usize()].time:
+            s.next_event_id <- id
+    return
+
+def add_rel(s: mutable Scheduler&, id: u32, event_time: i32, cb: void&?, user: mutable void&?) -> void:
+    can Unsafe.UncheckedIndex, Unsafe.PointerCast, Unsafe.StaleRef:
+        add_absolute(s, id, s.cycles + event_time, cb, user)
+    return
+
+def sched_fire(s: mutable Scheduler&) -> void:
+    can Unsafe.UncheckedIndex, Unsafe.PointerCast:
+        ev: mutable SchedulerEvent& = events_base(s)
+        cbs: mutable SchedulerEventCallback& = cbs_base(s)
+        while s.cycles >= ev[s.next_event_id.usize()].time:
+            id: u32 = s.next_event_id
+            ev_time: i32 = ev[id.usize()].time
+            ev[id.usize()].time <- DISABLE
+            find_next_event(s)
+            f: fn(mutable void&?, u32, u32) -> void = cbs[id.usize()].callback.cast[fn(mutable void&?, u32, u32) -> void]
+            user: mutable void&? = cbs[id.usize()].user
+            late: u32 = (s.cycles - ev_time).u32()
+            f(user, id, late)
+    return
+
+def sched_remove(s: mutable Scheduler&, id: u32) -> void:
+    can Unsafe.UncheckedIndex, Unsafe.PointerCast:
+        ev: mutable SchedulerEvent& = events_base(s)
+        ev[id.usize()].time <- DISABLE
+        if id == s.next_event_id:
+            find_next_event(s)
+    return
+
+def advance_to_next(s: mutable Scheduler&) -> void:
+    can Unsafe.UncheckedIndex, Unsafe.PointerCast:
+        ev: mutable SchedulerEvent& = events_base(s)
+        if ev[s.next_event_id.usize()].time > s.cycles:
+            s.cycles <- ev[s.next_event_id.usize()].time
+    return
+
+def reset_event(s: mutable Scheduler&) -> void:
+    can Unsafe.UncheckedIndex, Unsafe.PointerCast:
+        ev: mutable SchedulerEvent& = events_base(s)
+        i: mutable u32 = 0.u32()
+        while i < s.max_events:
+            if ev[i.usize()].time != DISABLE:
+                ev[i.usize()].time <- ev[i.usize()].time - TIMEOUT
+            i <- i + 1.u32()
+        s.cycles <- s.cycles - TIMEOUT
+    return
+
+def default_reset(user: mutable void&?, id: u32, late: u32) -> void:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex, Unsafe.StaleRef:
+        s: mutable Scheduler& = user.cast[usize].cast[mutable Scheduler&]
+        reset_event(s)
+        add_absolute(s, id, TIMEOUT, default_reset.cast[void&?], user)
+    return
+
+def sched_reset(s: mutable Scheduler&, starting_cycles: i32, reset_cb: void&?, user: mutable void&?) -> void:
+    can Unsafe.UncheckedIndex, Unsafe.PointerCast, Unsafe.StaleRef:
+        ev: mutable SchedulerEvent& = events_base(s)
+        i: mutable u32 = 0.u32()
+        while i < s.max_events:
+            ev[i.usize()].time <- DISABLE
+            i <- i + 1.u32()
+        s.next_event_id <- 0.u32()
+        if starting_cycles < TIMEOUT:
+            s.cycles <- starting_cycles
+        else:
+            s.cycles <- TIMEOUT
+        add_absolute(s, s.max_events - 1.u32(), TIMEOUT, reset_cb, user)
+    return
+
+def dummy_event(user: mutable void&?, id: u32, late: u32) -> void:
+    return
+
+def reset_event_id(s: mutable Scheduler&) -> u32:
+    return s.max_events - 1.u32()
+
+# --- savestate (never exercised by the parity suite; present so the core links
+# and so a future save/load path is correct). Serialization matches scheduler.c:
+# [max_events, cycles, next_event_id, events[max_events].time] as u32 words. ---
+def state_size(s: mutable Scheduler&) -> u32:
+    return 12.u32() + s.max_events * 4.u32()
+
+def save_state(s: mutable Scheduler&, data: mutable void&?, size: u32) -> i32:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex:
+        if size < state_size(s):
+            return -1
+        d: mutable u32& = data.cast[usize].cast[mutable u32&]
+        d[0.usize()] <- s.max_events
+        d[1.usize()] <- s.cycles.u32()
+        d[2.usize()] <- s.next_event_id
+        ev: mutable SchedulerEvent& = events_base(s)
+        i: mutable u32 = 0.u32()
+        while i < s.max_events:
+            d[(3.u32() + i).usize()] <- ev[i.usize()].time.u32()
+            i <- i + 1.u32()
+    return 0
+
+def load_state(s: mutable Scheduler&, data: mutable void&?, size: u32) -> i32:
+    can Unsafe.PointerCast, Unsafe.UncheckedIndex:
+        if size < 4.u32():
+            return -1
+        d: mutable u32& = data.cast[usize].cast[mutable u32&]
+        me: u32 = d[0.usize()]
+        if me == 0.u32():
+            return -1
+        if size < 12.u32() + me * 4.u32():
+            return -1
+        sched_quit(s)
+        _ = sched_init(s, me - 1.u32())
+        s.cycles <- d[1.usize()].i32()
+        s.next_event_id <- d[2.usize()]
+        ev: mutable SchedulerEvent& = events_base(s)
+        i: mutable u32 = 0.u32()
+        while i < me:
+            ev[i.usize()].time <- d[(3.u32() + i).usize()].i32()
+            i <- i + 1.u32()
+    return 0
+
+export fn scheduler_init(s: mutable Scheduler&, max_events: u32) -> i32 = sched_init
+export fn scheduler_quit(s: mutable Scheduler&) -> void = sched_quit
+export fn scheduler_reset(s: mutable Scheduler&, starting_cycles: i32, reset_cb: void&?, user: mutable void&?) -> void = sched_reset
+export fn scheduler_fire(s: mutable Scheduler&) -> void = sched_fire
+export fn scheduler_add(s: mutable Scheduler&, id: u32, event_time: i32, cb: void&?, user: mutable void&?) -> void = add_rel
+export fn scheduler_add_absolute(s: mutable Scheduler&, id: u32, event_time: i32, cb: void&?, user: mutable void&?) -> void = add_absolute
+export fn scheduler_remove(s: mutable Scheduler&, id: u32) -> void = sched_remove
+export fn scheduler_advance_to_next_event(s: mutable Scheduler&) -> void = advance_to_next
+export fn scheduler_reset_event(s: mutable Scheduler&) -> void = reset_event
+export fn scheduler_dummy_event(user: mutable void&?, id: u32, late: u32) -> void = dummy_event
+export fn scheduler_get_reset_event_id(s: mutable Scheduler&) -> u32 = reset_event_id
+export fn scheduler_state_size(s: mutable Scheduler&) -> u32 = state_size
+export fn scheduler_save_state(s: mutable Scheduler&, data: mutable void&?, size: u32) -> i32 = save_state
+export fn scheduler_load_state(s: mutable Scheduler&, data: mutable void&?, size: u32) -> i32 = load_state
