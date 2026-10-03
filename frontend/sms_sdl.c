@@ -12,7 +12,9 @@
 #include <SDL3/SDL.h>
 #include "sms.h"
 
-enum { SCALE = 3, AUDIO_FREQ = 48000, SAMPLE_COUNT = 4096 };
+// SAMPLE_COUNT small so the core hands us audio in fine-grained chunks; the
+// stream is primed with ~100ms of silence so playback never underruns.
+enum { SCALE = 3, AUDIO_FREQ = 48000, SAMPLE_COUNT = 1024, AUDIO_PRIME_MS = 100 };
 
 static struct SMS_Core sms;
 static uint32_t fb[2][SMS_SCREEN_HEIGHT * SMS_SCREEN_WIDTH];
@@ -23,7 +25,14 @@ static SDL_AudioStream* audio_stream;
 
 static uint32_t colour_cb(void* user, uint8_t r, uint8_t g, uint8_t b) {
     (void)user;
-    return ((uint32_t)r << 16) | ((uint32_t)g << 8) | b; // XRGB8888
+    // The core hands over raw palette channels: 2-bit (0-3) on SMS, 4-bit
+    // (0-15) on Game Gear. Expand to 8-bit before packing.
+    if (SMS_is_system_type_gg(&sms)) {
+        r *= 17; g *= 17; b *= 17;
+    } else {
+        r *= 85; g *= 85; b *= 85;
+    }
+    return 0xFF000000u | ((uint32_t)r << 16) | ((uint32_t)g << 8) | b;
 }
 
 static void vblank_cb(void* user, uint32_t overscan_colour) {
@@ -33,10 +42,13 @@ static void vblank_cb(void* user, uint32_t overscan_colour) {
     SMS_set_pixels(&sms, fb[fb_index], SMS_SCREEN_WIDTH, 32);
 }
 
+static uint64_t audio_bytes_pushed;
+
 static void apu_cb(void* user, int16_t* samples, uint32_t size) {
     (void)user;
     if (audio_stream) {
         SDL_PutAudioStreamData(audio_stream, samples, size * sizeof(*samples));
+        audio_bytes_pushed += size * sizeof(*samples);
     }
 }
 
@@ -72,16 +84,23 @@ int frontend_main(void) {
 
     SDL_Window* window = SDL_CreateWindow("TotalSMS (Elisa core)",
         SMS_SCREEN_WIDTH * SCALE, SMS_SCREEN_HEIGHT * SCALE, SDL_WINDOW_RESIZABLE);
+    if (!window) { fprintf(stderr, "SDL_CreateWindow: %s\n", SDL_GetError()); return 1; }
     SDL_Renderer* renderer = SDL_CreateRenderer(window, NULL);
-    SDL_SetRenderVSync(renderer, 1);
+    if (!renderer) { fprintf(stderr, "SDL_CreateRenderer: %s\n", SDL_GetError()); return 1; }
+    // No vsync: RenderPresent must not block the loop (audio queue paces it);
+    // a blocking present stalls emulation into bursts (jerky video, bursty
+    // audio refill).
+    SDL_SetRenderVSync(renderer, 0);
     SDL_Texture* texture = SDL_CreateTexture(renderer, SDL_PIXELFORMAT_XRGB8888,
         SDL_TEXTUREACCESS_STREAMING, SMS_SCREEN_WIDTH, SMS_SCREEN_HEIGHT);
+    if (!texture) { fprintf(stderr, "SDL_CreateTexture: %s\n", SDL_GetError()); return 1; }
     SDL_SetTextureScaleMode(texture, SDL_SCALEMODE_NEAREST);
+    SDL_SetTextureBlendMode(texture, SDL_BLENDMODE_NONE);
+    SDL_RaiseWindow(window);
 
     const SDL_AudioSpec spec = { SDL_AUDIO_S16, 2, AUDIO_FREQ };
     audio_stream = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK,
         &spec, NULL, NULL);
-    if (audio_stream) SDL_ResumeAudioStreamDevice(audio_stream);
 
     memset(&sms, 0, sizeof(sms));
     SMS_init(&sms);
@@ -95,6 +114,26 @@ int frontend_main(void) {
         fprintf(stderr, "loadrom failed\n");
         return 1;
     }
+
+    // Prime the audio stream just before emulation starts (priming any
+    // earlier gets consumed during rom load) and only then start playback.
+    if (audio_stream) {
+        static const int16_t silence[AUDIO_FREQ / 1000 * 2 * AUDIO_PRIME_MS];
+        SDL_PutAudioStreamData(audio_stream, silence, sizeof(silence));
+        SDL_ResumeAudioStreamDevice(audio_stream);
+    }
+
+    // Pace emulation off the AUDIO clock: keep the stream queue topped up to
+    // a target level. A timer-paced loop drifts against the audio device
+    // (SDL_Delay oversleeps), draining the queue into chronic underrun
+    // (crackle). Audio-driven pacing locks emu speed to playback exactly.
+    const int audio_target = AUDIO_FREQ * 2 * sizeof(int16_t) * 80 / 1000; // 80ms
+    const Uint64 frame_ns = 1000000000ull / 60;
+    Uint64 next_frame = SDL_GetTicksNS();
+
+    const char* quit_after_env = getenv("SMS_QUIT_AFTER");
+    long quit_after = quit_after_env ? atol(quit_after_env) : 0;
+    long loops = 0, frames_seen = 0;
 
     for (;;) {
         SDL_Event ev;
@@ -111,16 +150,52 @@ int frontend_main(void) {
             }
         }
 
-        SMS_run(&sms, SMS_cycles_per_frame(&sms));
+        if (audio_stream) {
+            // run frames until the audio queue is back at target (usually 1)
+            int guard = 4;
+            while (guard-- && SDL_GetAudioStreamQueued(audio_stream) < audio_target) {
+                SMS_run(&sms, SMS_cycles_per_frame(&sms));
+            }
+        } else {
+            SMS_run(&sms, SMS_cycles_per_frame(&sms));
+        }
 
         if (frame_ready) {
             frame_ready = 0;
-            SDL_UpdateTexture(texture, NULL, fb[fb_index ^ 1],
-                SMS_SCREEN_WIDTH * sizeof(uint32_t));
+            frames_seen++;
+            if (!SDL_UpdateTexture(texture, NULL, fb[fb_index ^ 1],
+                    SMS_SCREEN_WIDTH * sizeof(uint32_t))) {
+                fprintf(stderr, "SDL_UpdateTexture: %s\n", SDL_GetError());
+            }
+        }
+        loops++;
+        if (quit_after && loops >= quit_after) {
+            int nonzero = 0;
+            const uint32_t* px = fb[fb_index ^ 1];
+            for (int i = 0; i < SMS_SCREEN_WIDTH * SMS_SCREEN_HEIGHT; i++)
+                nonzero += px[i] != 0;
+            fprintf(stderr, "debug: loops=%ld frames_seen=%ld nonzero=%d renderer=%s queued_audio=%d pushed=%llu bytes (%.0f B/s expected 192000)\n",
+                loops, frames_seen, nonzero, SDL_GetRendererName(renderer),
+                audio_stream ? SDL_GetAudioStreamQueued(audio_stream) : -1,
+                (unsigned long long)audio_bytes_pushed,
+                (double)audio_bytes_pushed / (loops / 60.0));
+            goto done;
         }
         SDL_RenderClear(renderer);
         SDL_RenderTexture(renderer, texture, NULL, NULL);
         SDL_RenderPresent(renderer);
+
+        if (audio_stream) {
+            SDL_DelayNS(2000000); // 2ms; the audio queue does the real pacing
+        } else {
+            next_frame += frame_ns;
+            const Uint64 now = SDL_GetTicksNS();
+            if (next_frame > now) {
+                SDL_DelayNS(next_frame - now);
+            } else if (now - next_frame > frame_ns * 4) {
+                next_frame = now; // fell behind badly; resync
+            }
+        }
     }
 
 done:
